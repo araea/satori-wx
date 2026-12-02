@@ -42,6 +42,7 @@ constexpr int kReqOpen = 0x5A710003;
 // The heartbeat: restart WeChat's core service, and check that the notification, its channel and
 // the permission to show it are still there. There is no event for any of these going away.
 constexpr long long kHeartbeatMs = 10 * 60 * 1000;
+constexpr long long kNoticeCheckMs = 15 * 1000;
 // An automatic (module-driven) hold can never outlive a wedged send by more than this.
 constexpr long long kAutoTimeoutMs = 180 * 1000;
 // A burst of changes (a login, the listener and a client arriving together) is one pass.
@@ -118,6 +119,7 @@ char g_notify_detail[48] = "init";
 char g_service_detail[64] = "init";
 long long g_kick_ms = 0;
 long long g_next_beat_ms = 0;      // 0: due as soon as the Java side is ready
+long long g_next_notice_ms = 0;    // independent of the core services heartbeat (keeper thread only)
 long long g_beat_ms = 0;           // when the heartbeat last ran
 volatile bool g_verify = false;    // a status request asked for the notification to be verified
 volatile bool g_probe_req = false; // ... or for the sender to be probed again (it is not ready)
@@ -247,7 +249,7 @@ struct Java {
     jmethodID intent_ctor = nullptr, intent_component = nullptr, intent_put_int = nullptr, intent_put_string = nullptr,
               intent_put_bool = nullptr;
     jmethodID component_ctor = nullptr;
-    jmethodID channel_ctor = nullptr, ch_desc = nullptr, ch_badge = nullptr;
+    jmethodID channel_ctor = nullptr, ch_desc = nullptr, ch_badge = nullptr, ch_importance = nullptr;
     jmethodID lock_acquire = nullptr, lock_release = nullptr, lock_held = nullptr, lock_refcount = nullptr,
               lock_acquire_timeout = nullptr;
     jmethodID wlock_acquire = nullptr, wlock_release = nullptr, wlock_held = nullptr, wlock_refcount = nullptr;
@@ -306,9 +308,11 @@ jfieldID StaticField(JNIEnv *env, jclass cls, const char *name, const char *sign
 // without throwing, so the entry would simply never show.
 // If the primary id cannot be resurrected, the fallback id is used. Returns whether a usable
 // channel now exists and records its id in g_active_channel.
-bool EnsureChannel(JNIEnv *env) {
+enum class ChannelState { Missing, Blocked, Ready };
+
+ChannelState EnsureChannel(JNIEnv *env) {
     g_channel_ok = false;
-    if (!g_j.cls_channel || !g_j.channel_ctor || !g_j.nm || !g_j.nm_create) return false;
+    if (!g_j.cls_channel || !g_j.channel_ctor || !g_j.nm || !g_j.nm_create) return ChannelState::Missing;
     const char *const ids[] = {g_channel, g_channel_fallback};
     for (const char *id : ids) {
         g_active_channel = id;
@@ -329,18 +333,22 @@ bool EnsureChannel(JNIEnv *env) {
         // createNotificationChannel() silently ignores a channel whose id a ROM refuses to undelete.
         if (!g_j.nm_get) {
             g_channel_ok = true;
-            return true;
+            return ChannelState::Ready;
         }
         jobject existing = env->CallObjectMethod(g_j.nm, g_j.nm_get, String(env, id));
         Clear(env);
         if (existing) {
+            const jint importance = g_j.ch_importance ? env->CallIntMethod(existing, g_j.ch_importance) : -1;
+            const bool blocked = !env->ExceptionCheck() && importance == 0;
+            Clear(env);
             env->DeleteLocalRef(existing);
+            if (blocked) return ChannelState::Blocked; // respect the user's channel setting
             g_channel_ok = true;
-            return true;
+            return ChannelState::Ready;
         }
     }
     g_active_channel = g_channel;
-    return false;
+    return ChannelState::Missing;
 }
 
 // Builds the class cache. Requires a PushLocalFrame; the kept objects are global refs.
@@ -444,6 +452,7 @@ bool ResolveJava(JNIEnv *env) {
     g_j.channel_ctor = Method(env, g_j.cls_channel, "<init>", "(Ljava/lang/String;Ljava/lang/CharSequence;I)V");
     g_j.ch_desc = Method(env, g_j.cls_channel, "setDescription", "(Ljava/lang/String;)V");
     g_j.ch_badge = Method(env, g_j.cls_channel, "setShowBadge", "(Z)V");
+    g_j.ch_importance = Method(env, g_j.cls_channel, "getImportance", "()I");
 
     if (!g_j.get_app_context || !g_j.get_service) return false;
     jobject app_context = env->CallObjectMethod(application, g_j.get_app_context);
@@ -729,10 +738,19 @@ void Notify(JNIEnv *env, bool verify) {
         g_notify_ok = false;
         return;
     }
-    if (!changed && StillPosted(env)) return;
-
+    if (!changed && StillPosted(env)) {
+        g_notify_ok = true;
+        snprintf(g_notify_detail, sizeof(g_notify_detail), "posted");
+        return;
+    }
+    g_notify_ok = false;
     // The channel can disappear (WeChat or ColorOS deleting it): recreate it right before posting.
-    EnsureChannel(env);
+    const ChannelState channel = EnsureChannel(env);
+    if (channel != ChannelState::Ready) {
+        snprintf(g_notify_detail, sizeof(g_notify_detail), "%s",
+                 channel == ChannelState::Blocked ? "channel-blocked" : "channel-unavailable");
+        return;
+    }
     jobject builder = env->NewObject(g_j.cls_builder, g_j.builder_ctor, g_j.context, String(env, g_active_channel));
     if (!builder) {
         Clear(env);
@@ -796,8 +814,8 @@ void Notify(JNIEnv *env, bool verify) {
             snprintf(g_notify_detail, sizeof(g_notify_detail), "notify-failed");
             g_notify_ok = false;
         } else {
-            snprintf(g_notify_detail, sizeof(g_notify_detail), "posted");
-            g_notify_ok = true;
+            g_notify_ok = StillPosted(env);
+            snprintf(g_notify_detail, sizeof(g_notify_detail), "%s", g_notify_ok ? "posted" : "pending");
             if (!changed) g_reposts = g_reposts + 1;
             snprintf(g_last_key, sizeof(g_last_key), "%s", key);
         }
@@ -912,7 +930,10 @@ long long NextDeadline() {
         if (at > 0 && (next < 0 || at < next)) next = at;
     };
     if (g_vm && !g_j.started && !g_resolve_gave_up) consider(g_resolve_next_ms ? g_resolve_next_ms : 1);
-    if (g_j.ok) consider(g_next_beat_ms ? g_next_beat_ms : 1);
+    if (g_j.ok) {
+        consider(g_next_beat_ms ? g_next_beat_ms : 1);
+        consider(g_next_notice_ms ? g_next_notice_ms : 1);
+    }
     consider(g_probe_next_ms);
     pthread_mutex_lock(&g_mu);
     if (g_auto_depth > 0) consider(g_auto_since_ms + kAutoTimeoutMs);
@@ -936,6 +957,7 @@ void Pass() {
         g_was_online = false;
         g_probe_next_ms = 0;
         g_next_beat_ms = 0;
+        g_next_notice_ms = 0;
         g_send_state = kSendUnknown;
         pthread_mutex_unlock(&g_mu);
         JNIEnv *env = g_vm ? Env() : nullptr;
@@ -1024,17 +1046,20 @@ void Pass() {
         g_send_state = send.state;
     }
 
-    if (g_j.ok && env) {
-        const bool verify = beat || g_verify;
+    if (g_j.ok) {
+        const bool verify = g_verify || now >= g_next_notice_ms;
         g_verify = false;
-        pthread_mutex_lock(&g_mu);
-        if (env->PushLocalFrame(96) == 0) {
-            ApplyLock(env, false);
-            if (beat && g_instance == 0) Kick(env);
-            Notify(env, verify);
-            env->PopLocalFrame(nullptr);
+        if (verify) g_next_notice_ms = now + kNoticeCheckMs;
+        if (env) {
+            pthread_mutex_lock(&g_mu);
+            if (env->PushLocalFrame(96) == 0) {
+                Notify(env, verify);
+                ApplyLock(env, false);
+                if (beat && g_instance == 0) Kick(env);
+                env->PopLocalFrame(nullptr);
+            }
+            pthread_mutex_unlock(&g_mu);
         }
-        pthread_mutex_unlock(&g_mu);
     }
     if (beat) {
         g_next_beat_ms = now + kHeartbeatMs;

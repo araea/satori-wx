@@ -231,7 +231,7 @@ function heroLine() {
     }
     case 'service-down': return { tone: 'error', title: '服务没有响应',
       detail: d.updatePending ? '模块更新已经刷入但还没生效。重启手机后再试。'
-        : `微信在运行，但端口 ${port()}${S.failure === 'refused' ? ' 拒绝连接（服务没有启动）。' : ' 没有回应。'}刚刷入模块时需要重启手机；否则重新启动微信通常可以恢复。`,
+        : `微信在运行，但端口 ${port()}${S.failure === 'refused' ? ' 拒绝连接（服务没有启动）。' : ' 没有回应。'}刚刷入模块时需要重启手机；若重启微信仍未恢复，请检查 Zygisk Next 是否已启用应用模块。`,
       actions: [A.restart] };
     case 'config-pending': return { tone: 'warning', title: '新设置尚未生效', detail: '服务仍在使用旧的端口或令牌。重新启动微信后生效；客户端也要换成新的设置。', actions: [A.restart] };
     case 'account-unseen': return { tone: 'error', title: '服务没认出已登录的账号', detail: '微信里已经登录，但知言模块读不到账号身份——微信改了登录信息的存放位置。在模块修好之前，客户端收不到消息、也发不出去。复制诊断报告可以帮助排查。' };
@@ -342,7 +342,11 @@ function diagnostics() {
   let capability = sendText(!!(status || p));
   if (send?.detail && sendState() === 'incompatible') capability += `（${send.detail}）`;
   const keep = status?.keepalive;
-  const keepalive = !keep ? '—' : `${keep.notification ? '常驻通知已发布' : '常驻通知未发布'} · 唤醒锁${keep.wakelock ? '开启' : '关闭'}`
+  const notice = keep?.notification ? '常驻通知已发布' : ({
+    disabled: '微信通知权限关闭', 'channel-blocked': '知言通知渠道关闭',
+    'channel-unavailable': '知言通知渠道不可用', pending: '等待系统显示常驻通知',
+  }[keep?.notify] || '常驻通知未发布');
+  const keepalive = !keep ? '—' : `${notice} · 唤醒锁${keep.wakelock ? '开启' : '关闭'}`
     + ('cpu_held' in keep ? `（CPU ${keep.cpu_held ? '持有' : '释放'} · Wi-Fi ${keep.wifi_held ? '持有' : '释放'}）` : '');
   const changed = p?.changed_at;
   return [

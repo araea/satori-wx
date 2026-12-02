@@ -31,8 +31,9 @@ NOTES=${NOTES:-changelogs/$VER.md}
 unzip -tq "$ZIP"
 cmp -s module.prop <(unzip -p "$ZIP" module.prop) \
   || { echo "模块包清单与 module.prop 不一致，重新 ./build.sh" >&2; exit 1; }
-cmp -s zn_modules.txt <(unzip -p "$ZIP" zn_modules.txt) \
-  || { echo '模块包缺少正确的 Zygisk Next 作用域表，重新 ./build.sh' >&2; exit 1; }
+entries=$(unzip -Z1 "$ZIP")
+grep -Fxq 'zygisk/arm64-v8a.so' <<< "$entries" && ! grep -Fxq 'zn_modules.txt' <<< "$entries" \
+  || { echo '模块包须使用标准 Zygisk 应用模块布局，重新 ./build.sh' >&2; exit 1; }
 if [ "$DRY" = 0 ]; then
   [ -z "$(git status --porcelain)" ] || { echo '先提交变更，再构建和发布' >&2; exit 1; }
   TARGET=$(git rev-parse HEAD)

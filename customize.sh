@@ -4,8 +4,6 @@ SKIPUNZIP=0
 [ "$ARCH" = arm64 ] || abort "此模块仅支持 arm64"
 [ "${API:-0}" -ge 26 ] || abort "此模块需要 Android 8.0 或更新版本"
 [ -s "$MODPATH/zygisk/arm64-v8a.so" ] || abort "安装包缺少 Zygisk 库"
-[ "$(cat "$MODPATH/zn_modules.txt" 2>/dev/null)" = 'name=com.tencent.mm zygisk/arm64-v8a.so' ] \
-    || abort "安装包缺少正确的 Zygisk Next 作用域表"
 if [ ! -f /data/adb/modules/zygisksu/module.prop ] &&
    [ ! -f /data/adb/modules_update/zygisksu/module.prop ]; then
     ui_print "提示：未检测到 Zygisk Next；安装并启用后再重启。"
