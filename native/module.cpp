@@ -52,15 +52,28 @@ bool Matches(JNIEnv *env, jstring value, const char *expected, const char *alias
     return matches;
 }
 
+bool OwnsPrimaryData(jint uid) {
+    struct stat st{};
+    return lstat(kPrimaryData, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == static_cast<uid_t>(uid);
+}
+
 bool ReadModuleConfig(zygisk::Api *api) {
     const int dir = api->getModuleDir();
-    if (dir < 0) return false;
+    if (dir < 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "startup: Zygisk did not supply the module directory");
+        return false;
+    }
     const int fd = openat(dir, "satori-wx.conf", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    const int error = errno;
     close(dir);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "startup: cannot open satori-wx.conf: %s", strerror(error));
+        return false;
+    }
     struct stat st{};
     const bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && satori::ReadConfig(fd, &g_config);
     close(fd);
+    if (!valid) __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "startup: satori-wx.conf is invalid or unreadable");
     return valid;
 }
 
@@ -300,21 +313,27 @@ public:
     }
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
         configured_ = false;
-        // The WebUI and boot service manage Android user 0. Don't let another profile's
-        // process contend for the same loopback listener or receive the module token.
-        if (!args || args->uid < 10000 || args->uid >= 20000 || (args->is_child_zygote && *args->is_child_zygote) ||
-            !Matches(env_, args->nice_name, kHostPackage) ||
-            !Matches(env_, args->app_data_dir, kPrimaryData, kPrimaryDataAlias) ||
-            (api_->getFlags() & zygisk::PROCESS_ON_DENYLIST)) {
+        if (!args || !Matches(env_, args->nice_name, kHostPackage)) {
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+        // Only the primary user's application may receive the token. If the loader does not
+        // supply a canonical data path, verify ownership of the installed app's directory instead.
+        const char *skip = nullptr;
+        if (args->uid < 10000 || args->uid >= 20000 || (args->is_child_zygote && *args->is_child_zygote))
+            skip = "not the primary-user WeChat app process";
+        else if (api_->getFlags() & zygisk::PROCESS_ON_DENYLIST)
+            skip = "Zygisk marked WeChat as excluded";
+        else if (!Matches(env_, args->app_data_dir, kPrimaryData, kPrimaryDataAlias) && !OwnsPrimaryData(args->uid))
+            skip = "cannot verify the primary WeChat data directory";
+        if (skip) {
+            __android_log_print(ANDROID_LOG_WARN, "SatoriWx", "startup: %s", skip);
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
         // Only the config needs the pre-specialization Zygisk API. No worker or hook runs here.
         configured_ = ReadModuleConfig(api_);
-        if (!configured_) {
-            __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "missing or invalid satori-wx.conf; server disabled");
-            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
-        }
+        if (!configured_) api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
         if (!configured_) return;
@@ -323,6 +342,7 @@ public:
             __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "GetJavaVM failed; server disabled");
             return;
         }
+        __android_log_print(ANDROID_LOG_INFO, "SatoriWx", "startup: WeChat main process accepted");
         strcpy(g_data_dir, kPrimaryData);
         if (!satori::EnsureStoreDir(g_data_dir))
             __android_log_print(ANDROID_LOG_WARN, "SatoriWx", "state directory not available yet");
