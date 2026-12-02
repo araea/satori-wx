@@ -227,13 +227,11 @@ struct Java {
     // or every retry would leak another set of global references.
     bool started = false;
     jobject context = nullptr;   // Application
-    jobject power = nullptr;     // PowerManager
-    jobject wifi = nullptr;      // WifiManager
     jobject nm = nullptr;        // NotificationManager
     jobject lock = nullptr;      // PowerManager.WakeLock
     jobject wifi_lock = nullptr; // WifiManager.WifiLock
-    jclass cls_context = nullptr, cls_pm = nullptr, cls_nm = nullptr, cls_builder = nullptr, cls_big = nullptr,
-           cls_pi = nullptr, cls_intent = nullptr, cls_component = nullptr, cls_channel = nullptr, cls_sbn = nullptr;
+    jclass cls_context = nullptr, cls_nm = nullptr, cls_builder = nullptr, cls_big = nullptr, cls_pi = nullptr,
+           cls_intent = nullptr, cls_component = nullptr, cls_channel = nullptr, cls_sbn = nullptr;
     jmethodID get_service = nullptr, get_package_name = nullptr, get_app_context = nullptr, get_app_info = nullptr,
               get_package_manager = nullptr, start_service = nullptr;
     jfieldID app_icon = nullptr;
@@ -250,10 +248,9 @@ struct Java {
               intent_put_bool = nullptr;
     jmethodID component_ctor = nullptr;
     jmethodID channel_ctor = nullptr, ch_desc = nullptr, ch_badge = nullptr;
-    jmethodID pm_new_lock = nullptr, lock_acquire = nullptr, lock_release = nullptr, lock_held = nullptr,
-              lock_refcount = nullptr, lock_acquire_timeout = nullptr;
-    jmethodID wifi_new_lock = nullptr, wlock_acquire = nullptr, wlock_release = nullptr, wlock_held = nullptr,
-              wlock_refcount = nullptr;
+    jmethodID lock_acquire = nullptr, lock_release = nullptr, lock_held = nullptr, lock_refcount = nullptr,
+              lock_acquire_timeout = nullptr;
+    jmethodID wlock_acquire = nullptr, wlock_release = nullptr, wlock_held = nullptr, wlock_refcount = nullptr;
     jmethodID sbn_id = nullptr;
     jint icon = 0;
 };
@@ -360,7 +357,6 @@ bool ResolveJava(JNIEnv *env) {
     if (!g_j.cls_context) return false;
     jclass app_info_class = Class(env, "android/content/pm/ApplicationInfo");
     jclass package_manager = Class(env, "android/content/pm/PackageManager");
-    g_j.cls_pm = static_cast<jclass>(env->NewGlobalRef(Class(env, "android/os/PowerManager")));
     g_j.cls_nm = static_cast<jclass>(env->NewGlobalRef(Class(env, "android/app/NotificationManager")));
     g_j.cls_builder = static_cast<jclass>(env->NewGlobalRef(Class(env, "android/app/Notification$Builder")));
     g_j.cls_big = static_cast<jclass>(env->NewGlobalRef(Class(env, "android/app/Notification$BigTextStyle")));
@@ -371,7 +367,7 @@ bool ResolveJava(JNIEnv *env) {
     g_j.cls_sbn =
         static_cast<jclass>(env->NewGlobalRef(Class(env, "android/service/notification/StatusBarNotification")));
 
-    const bool resolved = g_j.cls_pm && g_j.cls_nm && g_j.cls_builder && g_j.cls_big && g_j.cls_pi && g_j.cls_intent &&
+    const bool resolved = g_j.cls_nm && g_j.cls_builder && g_j.cls_big && g_j.cls_pi && g_j.cls_intent &&
                           g_j.cls_component && g_j.cls_channel && g_j.cls_sbn && app_info_class && package_manager;
     if (!resolved) return false;
 
@@ -458,34 +454,34 @@ bool ResolveJava(JNIEnv *env) {
     env->DeleteLocalRef(application);
     if (!g_j.context) return false;
 
-    jobject power = env->CallObjectMethod(g_j.context, g_j.get_service, String(env, "power"));
-    jobject wifi = env->CallObjectMethod(g_j.context, g_j.get_service, String(env, "wifi"));
-    jobject nm = env->CallObjectMethod(g_j.context, g_j.get_service, String(env, "notification"));
-    Clear(env);
-    if (!power || !wifi || !nm) {
-        if (power) env->DeleteLocalRef(power);
-        if (wifi) env->DeleteLocalRef(wifi);
-        if (nm) env->DeleteLocalRef(nm);
+    auto service = [&](const char *name) -> jobject {
+        const jstring key = String(env, name);
+        jobject object = key ? env->CallObjectMethod(g_j.context, g_j.get_service, key) : nullptr;
+        Clear(env);
+        return object;
+    };
+    jobject nm = service("notification");
+    if (!nm) return false;
+    g_j.nm = env->NewGlobalRef(nm);
+    if (!g_j.nm) {
+        Clear(env);
         return false;
     }
-    g_j.power = env->NewGlobalRef(power);
-    g_j.wifi = env->NewGlobalRef(wifi);
-    g_j.nm = env->NewGlobalRef(nm);
 
-    jclass power_class = env->GetObjectClass(power);
-    jclass wifi_class = env->GetObjectClass(wifi);
-    g_j.pm_new_lock =
-        Method(env, power_class, "newWakeLock", "(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;");
-    g_j.wifi_new_lock =
-        Method(env, wifi_class, "createWifiLock", "(ILjava/lang/String;)Landroid/net/wifi/WifiManager$WifiLock;");
-    Clear(env);
-    jobject lock = g_j.pm_new_lock
-                       ? env->CallObjectMethod(power, g_j.pm_new_lock, kPartialWakeLock, String(env, g_lock_tag))
-                       : nullptr;
-    jobject wifi_lock = g_j.wifi_new_lock
-                            ? env->CallObjectMethod(wifi, g_j.wifi_new_lock, kWifiFullHighPerf, String(env, g_lock_tag))
-                            : nullptr;
-    Clear(env);
+    // Wake locks are optional; failure to resolve either service must not block notifications.
+    auto new_lock = [&](const char *service_name, const char *method, const char *sig, jint mode) -> jobject {
+        jobject manager = service(service_name);
+        if (!manager) return nullptr;
+        const jmethodID make = Method(env, env->GetObjectClass(manager), method, sig);
+        const jstring tag = make ? String(env, g_lock_tag) : nullptr;
+        jobject lock = tag ? env->CallObjectMethod(manager, make, mode, tag) : nullptr;
+        Clear(env);
+        return lock;
+    };
+    jobject lock =
+        new_lock("power", "newWakeLock", "(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;", kPartialWakeLock);
+    jobject wifi_lock = new_lock("wifi", "createWifiLock",
+                                 "(ILjava/lang/String;)Landroid/net/wifi/WifiManager$WifiLock;", kWifiFullHighPerf);
     if (lock) {
         jclass lock_class = env->GetObjectClass(lock);
         g_j.lock_acquire = Method(env, lock_class, "acquire", "()V");
@@ -513,12 +509,6 @@ bool ResolveJava(JNIEnv *env) {
         g_j.wifi_lock = env->NewGlobalRef(wifi_lock);
         env->DeleteLocalRef(wlock_class);
     }
-    env->DeleteLocalRef(power_class);
-    env->DeleteLocalRef(wifi_class);
-    env->DeleteLocalRef(power);
-    env->DeleteLocalRef(wifi);
-    env->DeleteLocalRef(nm);
-
     // The host's own launcher icon, resolved once; the fallback is a system drawable so the
     // notification is always valid even if the icon lookup fails.
     jobject app_info = g_j.get_app_info ? env->CallObjectMethod(g_j.context, g_j.get_app_info) : nullptr;
@@ -545,10 +535,10 @@ bool ResolveJava(JNIEnv *env) {
     EnsureChannel(env);
 
     // Only mark ready when every method called unconditionally below is present; a null
-    // method ID would be a hard crash, not a Java exception. The chronometer pair is optional.
-    const bool complete = g_j.lock && g_j.wifi_lock && g_j.builder_ctor && g_j.b_icon && g_j.b_title && g_j.b_text &&
-                          g_j.b_style && g_j.b_ongoing && g_j.b_alert && g_j.b_when && g_j.b_category && g_j.b_build &&
-                          g_j.big_ctor && g_j.big_set && g_j.nm_notify && g_j.nm_cancel;
+    // method ID would be a hard crash, not a Java exception. The locks and chronometer are optional.
+    const bool complete = g_j.builder_ctor && g_j.b_icon && g_j.b_title && g_j.b_text && g_j.b_style && g_j.b_ongoing &&
+                          g_j.b_alert && g_j.b_when && g_j.b_category && g_j.b_build && g_j.big_ctor && g_j.big_set &&
+                          g_j.nm_notify && g_j.nm_cancel;
     g_j.ok = complete;
     return complete;
 }
@@ -568,7 +558,7 @@ bool IsHeld(JNIEnv *env, jobject lock, jmethodID method) {
 // really does end on schedule. Caller holds g_mu and g_j.ok.
 void ApplyLock(JNIEnv *env, bool rearm) {
     const bool want_cpu = g_want_lock || g_auto_depth > 0;
-    if (want_cpu) {
+    if (want_cpu && g_j.lock) {
         if (g_want_lock) {
             // A user hold is untimed. PowerManager only cancels the pending timeout releaser on
             // release(), so promoting a timed lock has to release first; otherwise it expires.
@@ -598,7 +588,7 @@ void ApplyLock(JNIEnv *env, bool rearm) {
     // just as badly as an upload fails behind it.
     const bool want_wifi = want_cpu || g_sustain_wifi;
     const bool wifi_held = IsHeld(env, g_j.wifi_lock, g_j.wlock_held);
-    if (want_wifi && !wifi_held && g_j.wlock_acquire)
+    if (want_wifi && !wifi_held && g_j.wifi_lock && g_j.wlock_acquire)
         env->CallVoidMethod(g_j.wifi_lock, g_j.wlock_acquire);
     else if (!want_wifi && wifi_held && g_j.wlock_release)
         env->CallVoidMethod(g_j.wifi_lock, g_j.wlock_release);

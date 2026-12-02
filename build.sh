@@ -43,6 +43,7 @@ mapfile -t MODULE < <(sources "${MODULE_ONLY[@]}")
 "$CXX" "${FLAGS[@]}" "$R/tools/wxnames_check.cpp" "$R/native/wx_derive.cpp" "$R/native/wx_dex.cpp" "$R/native/wx_names.cpp" \
     -Wl,--no-undefined -ldl -o "$OUT/wxnames_check"
 cp "$R/module.prop" "$R/customize.sh" "$R/service.sh" "$R/action.sh" "$R/uninstall.sh" "$R/ctl.sh" "$R/tools/wxguard.sh" "$WORK/module/"
+cp "$R/zn_modules.txt" "$WORK/module/"
 # The module contains no system overlay; Zygisk Next loads the ABI-specific library directly.
 touch "$WORK/module/skip_mount"
 chmod 0755 "$WORK/module/service.sh" "$WORK/module/action.sh" "$WORK/module/uninstall.sh" "$WORK/module/ctl.sh" "$WORK/module/wxguard.sh"
@@ -56,6 +57,8 @@ patchelf --remove-rpath "$OUT/satori-wx-check"; patchelf --remove-rpath "$OUT/sa
 python3 "$R/tools/check-native.py" "$WORK/module/zygisk/arm64-v8a.so"
 ZIP="$OUT/satori-wx-server-$VERSION.zip"
 (cd "$WORK/module" && zip -qr "$WORK/artifact.zip" .)
+printf 'name=com.tencent.mm zygisk/arm64-v8a.so\n' | cmp -s - <(unzip -p "$WORK/artifact.zip" zn_modules.txt) \
+    || { echo 'ZIP 缺少正确的 Zygisk Next 作用域表' >&2; exit 1; }
 # Replace only owned build outputs; old versioned ZIPs remain available for rollback.
 rm -rf -- "$OUT/module-server"
 mv "$WORK/module" "$OUT/module-server"

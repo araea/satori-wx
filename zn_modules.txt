@@ -1,0 +1,1 @@
+name=com.tencent.mm zygisk/arm64-v8a.so
