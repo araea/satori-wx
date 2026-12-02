@@ -24,14 +24,13 @@ while [ $# -gt 0 ]; do
 done
 
 VER=$(sed -n 's/^version=//p' module.prop)
-CODE=$(sed -n 's/^versionCode=//p' module.prop)
 ZIP=build/satori-wx-server-$VER.zip
 NOTES=${NOTES:-changelogs/$VER.md}
 [ -f "$NOTES" ] || { echo "缺少更新说明：$NOTES" >&2; exit 1; }
 [ -f "$ZIP" ] || { echo "缺少 $ZIP，先跑 ./build.sh" >&2; exit 1; }
-[ "$(unzip -p "$ZIP" module.prop | sed -n 's/^versionCode=//p')" = "$CODE" ] &&
-  [ "$(unzip -p "$ZIP" module.prop | sed -n 's/^version=//p')" = "$VER" ] \
-  || { echo "模块包版本与 module.prop 不一致，重新 ./build.sh" >&2; exit 1; }
+unzip -tq "$ZIP"
+cmp -s module.prop <(unzip -p "$ZIP" module.prop) \
+  || { echo "模块包清单与 module.prop 不一致，重新 ./build.sh" >&2; exit 1; }
 if [ "$DRY" = 0 ]; then
   [ -z "$(git status --porcelain)" ] || { echo '先提交变更，再构建和发布' >&2; exit 1; }
   TARGET=$(git rev-parse HEAD)

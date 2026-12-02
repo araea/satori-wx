@@ -1,7 +1,7 @@
 id=satori_wx
 name=知言
-version=v0.23.0
-versionCode=58
+version=v0.23.1
+versionCode=59
 author=araea
 description=微信 8.0.80 的 Satori v1 实现端，面向 Zygisk Next（arm64），内置 WebUI 与保活。
 updateJson=https://github.com/araea/satori-wx/releases/latest/download/update.json
