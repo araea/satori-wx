@@ -7,7 +7,7 @@
 ## 安装
 
 - Android 8.0+，`arm64-v8a`。适配微信 `com.tencent.mm` **8.0.80（3220）**，仅 Android 主用户的微信主进程，不支持 QQ 或应用分身。
-- 按 [Zygisk Next 官方说明](https://github.com/Dr-TSNG/ZygiskNext) 安装并启用 Zygisk Next；若使用 Magisk，关闭内置 Zygisk。不要将微信放入拒绝注入列表。
+- 按 [Zygisk Next 官方说明](https://github.com/Dr-TSNG/ZygiskNext) 安装并启用 Zygisk Next；若使用 Magisk，关闭内置 Zygisk。若启用了 Zygisk Next 的强制排除策略，请确保该策略允许微信加载应用模块。
 
 从 [GitHub Releases](https://github.com/araea/satori-wx/releases) 下载模块 ZIP，在 root 管理器中刷入并重启。打开微信登录；在支持模块 WebUI 的管理器中，从模块列表打开「知言」，确认总开关已开启并查看连接状态。总开关关闭时，本地端口和常驻通知都会停止。若服务在线但没有常驻通知，请检查系统设置里微信的通知权限与「知言服务状态」渠道。无需单独安装知言 APK。
 

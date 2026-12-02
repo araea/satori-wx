@@ -319,11 +319,11 @@ public:
         }
         // Only the primary user's application may receive the token. If the loader does not
         // supply a canonical data path, verify ownership of the installed app's directory instead.
+        // The loader enforces its own policy. PROCESS_ON_DENYLIST reports membership, not
+        // whether enforcement is enabled; an allowed callback must not be discarded for it.
         const char *skip = nullptr;
         if (args->uid < 10000 || args->uid >= 20000 || (args->is_child_zygote && *args->is_child_zygote))
             skip = "not the primary-user WeChat app process";
-        else if (api_->getFlags() & zygisk::PROCESS_ON_DENYLIST)
-            skip = "Zygisk marked WeChat as excluded";
         else if (!Matches(env_, args->app_data_dir, kPrimaryData, kPrimaryDataAlias) && !OwnsPrimaryData(args->uid))
             skip = "cannot verify the primary WeChat data directory";
         if (skip) {
