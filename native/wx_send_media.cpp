@@ -5,9 +5,9 @@
 // is rare next to text), so a WeChat build that renamed one of them costs that one request and
 // never the whole sender.
 //
-// The WeChat names involved are in wx_names.h (verified for 8.0.78 and 8.0.79; wx_discover.cpp finds them
+// The WeChat names involved are in wx_names.h (8.0.80; wx_discover.cpp tries to find them
 // for other builds). Every sender tries the sets of names in turn and uses the first whose classes and
-// members all exist. In terms of the 8.0.78 names:
+// members all exist. In terms of the original 8.0.78 names:
 //   File   pluginsdk.model.app.k0.k()                       -> attachment directory (with '/')
 //          pluginsdk.model.app.k0.f(dir, title, ext)        -> free destination path in it
 //          dx0.r.v(xml)                                     -> parsed <appmsg> content (type 6)
@@ -58,6 +58,21 @@ jfieldID Field(JNIEnv *env, jclass cls, const char *name, const char *signature)
     jfieldID id = env->GetFieldID(cls, name, signature);
     if (env->ExceptionCheck()) env->ExceptionClear();
     return id;
+}
+
+// Match the constructor layout we actually know how to call. Discovered names may be
+// from a later APK, where resolving <init> alone doesn't guarantee the same argument ABI.
+bool VideoCrossLayout(const char *desc) {
+    if (*desc++ != '(') return false;
+    for (const char *kind = "LLLLLLZLLLZZZ"; *kind; ++kind) {
+        if (*desc++ != *kind) return false;
+        if (*kind == 'L') {
+            desc = strchr(desc, ';');
+            if (!desc) return false;
+            ++desc;
+        }
+    }
+    return !strcmp(desc, "Ljava/lang/String;)V");
 }
 
 // Owns local references so every early return releases them.
@@ -437,7 +452,9 @@ SendResult SendVideo(const char *talker, const char *path, const char *thumb_pat
         if (env->ExceptionCheck()) env->ExceptionClear();
         lookup = StaticMethod(env, n0, n.value[kLocatorGetName], n.value[kLocatorGetDesc]);
         element_ctor = Method(env, element_class, "<init>", n.value[kVideoElementCtorDesc]);
-        cross_ctor = Method(env, cross_class, "<init>", n.value[kVideoCrossCtorDesc]);
+        cross_ctor = VideoCrossLayout(n.value[kVideoCrossCtorDesc])
+                         ? Method(env, cross_class, "<init>", n.value[kVideoCrossCtorDesc])
+                         : nullptr;
         prepare = StaticMethod(env, prepare_class, n.value[kPrepareName], "()V");
         if (n0 && service_interface && element_class && cross_class && lookup && element_ctor && cross_ctor) names = &n;
     }
@@ -475,10 +492,11 @@ SendResult SendVideo(const char *talker, const char *path, const char *thumb_pat
         env->ExceptionClear();
         jname = nullptr;
     }
-    // The chat UI's own arguments: compress as WeChat sees fit, no import copy.
-    jobject cross =
-        locals.keep(env->NewObject(cross_class, cross_ctor, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                   JNI_FALSE, nullptr, nullptr, nullptr, JNI_FALSE, JNI_FALSE, JNI_FALSE));
+    // Use WeChat's normal compression path. 8.0.80 adds a nullable string after the three flags.
+    const jvalue cross_args[] = {{.l = nullptr},   {.l = nullptr},   {.l = nullptr},   {.l = nullptr}, {.l = nullptr},
+                                 {.l = nullptr},   {.z = JNI_FALSE}, {.l = nullptr},   {.l = nullptr}, {.l = nullptr},
+                                 {.z = JNI_FALSE}, {.z = JNI_FALSE}, {.z = JNI_FALSE}, {.l = nullptr}};
+    jobject cross = locals.keep(env->NewObjectA(cross_class, cross_ctor, cross_args));
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         cross = nullptr;

@@ -25,6 +25,10 @@ Adapter *CreateAdapter(const char *data_dir, EventBus *bus) {
 
 void DestroyAdapter(Adapter *adapter) { free(adapter); }
 
+void AdapterReset(Adapter *adapter) {
+    if (adapter) adapter->published = false;
+}
+
 namespace {
 bool PublishLogin(Adapter *adapter, const char *type, const Account &account, int sn) {
     char *json = AccountEvent(type, account, sn);

@@ -167,14 +167,14 @@ void TestStatusShape() {
 
     // The connection count is what the notification and the Wi-Fi sustain read.
     satori::g_client_count = 2;
-    satori::g_server_ready = true;
+    satori::SetServerReady(true);
     satori::g_login_count = 1;
     keep = Block(&status);
     CheckNumber(keep, "clients", 2);
     CheckNumber(keep, "uptime_ms", 0); // uptime starts when the keeper notices, not here
     cJSON_Delete(status);
     satori::g_client_count = 0;
-    satori::g_server_ready = false;
+    satori::SetServerReady(false);
     satori::g_login_count = 0;
 }
 
@@ -254,7 +254,7 @@ void TestKeeper() {
     // A change wakes it, once, and the file follows. Several changes in a burst are one pass.
     const double before = Number("wakes");
     satori::g_login_count = 1;
-    satori::g_server_ready = true;
+    satori::SetServerReady(true);
     satori::g_client_count = 1;
     for (int i = 0; i < 20; ++i) satori::NotifyStateChanged();
     doc = WaitState(state, 2000, [](const cJSON *d) { return cJSON_IsTrue(Field(d, "listening")); });
@@ -324,7 +324,7 @@ void TestKeeper() {
     free(stamped);
 
     satori::g_client_count = 0;
-    satori::g_server_ready = false;
+    satori::SetServerReady(false);
     satori::g_login_count = 0;
     unlink(state);
     unlink(tmp);

@@ -271,7 +271,7 @@ private:
     int ByProto(const char *proto, int want_static, bool require_final, Mem *out, int max);
     int StaticFieldsOf(const char *type, Mem *out, int max);
     bool Ctor(int cls, const char *pattern, char *desc, size_t size);
-    int ServiceOf(int impl, char *desc, size_t size);
+    bool ServiceOf(int impl, char *desc, size_t size, bool prefer_owner = false);
 
     // -- results ----------------------------------------------------------------------------------
     void Set(WxKey key, const char *value);
@@ -611,20 +611,38 @@ bool Engine::Ctor(int cls, const char *pattern, char *desc, size_t size) {
     return found == 1;
 }
 
-int Engine::ServiceOf(int impl, char *desc, size_t size) {
+bool Engine::ServiceOf(int impl, char *desc, size_t size, bool prefer_owner) {
     const char *root = Ret(out.value[kLocatorGetDesc]);
-    if (!*root) return 0;
-    if (impl < 0 || impl >= class_count_) return 0;
+    if (!*root || impl < 0 || impl >= class_count_) return false;
     const ClassEntry &entry = classes_[impl];
-    int found = 0;
+    const char *only = nullptr, *owner = nullptr;
+    int found = 0, owners = 0;
     for (int k = 0; k < entry.iface_count; ++k) {
         const char *iface = entry.ifaces[k];
-        if (strcmp(iface, root) && IsA(Find(iface), root)) {
-            if (desc) CopyTo(desc, size, iface);
-            ++found;
+        const int cls = Find(iface);
+        if (!strcmp(iface, root) || !IsA(cls, root)) continue;
+        ++found;
+        only = iface;
+        if (!prefer_owner) continue;
+        // 8.0.80's image implementation also implements a secondary service. The image
+        // interface owns a Kotlin default-argument bridge with itself as the first parameter.
+        Mem methods[kMaxCandidates];
+        const int count = MethodsOf(cls, nullptr, nullptr, 1, methods, kMaxCandidates);
+        for (int i = 0; i < count; ++i) {
+            char args[16][160];
+            const int n = Params(methods[i].desc, args, 16);
+            if (n >= 3 && !strcmp(args[0], iface) && !strcmp(args[n - 2], "I") &&
+                !strcmp(args[n - 1], "Ljava/lang/Object;")) {
+                owner = iface;
+                ++owners;
+                break;
+            }
         }
     }
-    return found == 1 ? 1 : 0;
+    const char *selected = found == 1 ? only : owners == 1 ? owner : nullptr;
+    if (!selected) return false;
+    CopyTo(desc, size, selected);
+    return true;
 }
 
 // -- results --------------------------------------------------------------------------------------
@@ -985,8 +1003,7 @@ bool FlowMethod(const char *proto) {
 } // namespace
 
 void Engine::RuleImage() {
-    int impls[16];
-    int impl_count = 0;
+    int impl = -1;
     int classes[64];
     const int count = AnchorClasses(kImgService, classes, 64);
     for (int i = 0; i < count; ++i) {
@@ -996,15 +1013,22 @@ void Engine::RuleImage() {
         for (int k = 0; k < mc; ++k)
             if (FlowMethod(list[k].desc)) ++flow;
         TRACE("image %s methods=%d flow=%d\n", classes_[classes[i]].desc, mc, flow);
-        if (flow == 1) impls[impl_count++] = classes[i];
+        if (flow != 1) continue;
+        if (impl >= 0) {
+            Fail(kImageServiceCls, "ambiguous image implementation");
+            return;
+        }
+        impl = classes[i];
     }
-    if (impl_count != 1) {
-        Fail(kImageServiceCls, "image service candidates");
+    if (impl < 0) {
+        Fail(kImageServiceCls, "no image implementation");
         return;
     }
-    const int impl = impls[0];
     char service[160];
-    if (ServiceOf(impl, service, sizeof(service))) SetClass(kImageServiceCls, service);
+    if (ServiceOf(impl, service, sizeof(service), true))
+        SetClass(kImageServiceCls, service);
+    else
+        Fail(kImageServiceCls, "ambiguous image service interface");
     Mem list[kMaxCandidates];
     const int mc = MethodsOf(impl, nullptr, nullptr, 0, list, kMaxCandidates);
     const Mem *send = nullptr;

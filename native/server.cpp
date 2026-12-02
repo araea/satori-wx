@@ -31,7 +31,7 @@ namespace {
 // A stop pipe lets the module close the listener from another thread when the master switch is
 // turned off: poll() wakes on it, the loop drops every client and closes the port.
 int g_stop_read = -1, g_stop_write = -1;
-volatile bool g_stop_requested = false;
+bool g_stop_requested = false; // protected by g_stop_mu
 pthread_mutex_t g_stop_mu = PTHREAD_MUTEX_INITIALIZER;
 constexpr size_t kHeader = 8192, kMessage = 16384, kInput = kHeader + kMessage;
 // Only `upload.create` may carry a larger body, and only from an authenticated caller: the
@@ -1289,33 +1289,21 @@ int Listen(const Config &config) {
     return fd;
 }
 void Run(int listener, const Config &config, EventBus *bus, const Backend *backend) {
-    int stop_pipe[2] = {-1, -1};
+    Hub *hub = CreateHub();
+    WebHooks *hooks = hub ? CreateWebHooks() : nullptr;
+    auto *clients = hooks ? static_cast<Client *>(calloc(kClients, sizeof(Client))) : nullptr;
+    int stop_pipe[2];
     pthread_mutex_lock(&g_stop_mu);
-    const bool stopped_before_start = g_stop_requested;
-    if (!stopped_before_start && pipe2(stop_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+    const bool started = clients && !g_stop_requested && pipe2(stop_pipe, O_CLOEXEC | O_NONBLOCK) == 0;
+    if (started) {
         g_stop_read = stop_pipe[0];
         g_stop_write = stop_pipe[1];
     }
     pthread_mutex_unlock(&g_stop_mu);
-    if (stopped_before_start) {
-        close(listener);
-        g_server_ready = false;
-        return;
-    }
-    Hub *hub = CreateHub();
-    if (!hub) {
-        close(listener);
-        return;
-    }
-    WebHooks *hooks = CreateWebHooks();
-    if (!hooks) {
-        DestroyHub(hub);
-        close(listener);
-        return;
-    }
-    auto *clients = static_cast<Client *>(calloc(kClients, sizeof(Client)));
-    if (!clients) {
-        DestroyHub(hub);
+    if (!started) {
+        free(clients);
+        if (hooks) DestroyWebHooks(hooks);
+        if (hub) DestroyHub(hub);
         close(listener);
         return;
     }
@@ -1323,6 +1311,8 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
         clients[i].fd = -1;
         clients[i].file_fd = -1;
     }
+    SetServerReady(true);
+    NotifyStateChanged();
     for (;;) {
         // Drain a bounded native producer queue before polling clients.
         DrainWake(bus);
@@ -1490,7 +1480,7 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
     if (g_stop_write >= 0) close(g_stop_write);
     g_stop_read = g_stop_write = -1;
     pthread_mutex_unlock(&g_stop_mu);
-    g_server_ready = false;
+    SetServerReady(false);
     NotifyStateChanged();
 }
 } // namespace satori

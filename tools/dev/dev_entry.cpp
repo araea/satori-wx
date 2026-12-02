@@ -80,8 +80,6 @@ void *Serve(void *) {
         __android_log_print(ANDROID_LOG_ERROR, "SatoriDev", "listen failed");
         return nullptr;
     }
-    satori::g_server_ready = true;
-    satori::NotifyStateChanged();
     __android_log_print(ANDROID_LOG_INFO, "SatoriDev", "dev Satori listening at 127.0.0.1:%u", g_config.port);
     satori::Run(listener, g_config, g_bus, satori::WeChatBackend());
     return nullptr;

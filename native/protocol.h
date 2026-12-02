@@ -112,12 +112,12 @@ cJSON *ReadyBody(Hub *hub);
 // Number of ONLINE logins currently in the hub snapshot. Updated by Apply; the message
 // store waits for this so it does not publish before the login is known (events are dropped).
 extern volatile int g_login_count;
-// True once the listener is bound. The in-process keeper reports it in the notification so
-// a port conflict is visible instead of showing a healthy-but-deaf service.
-extern volatile bool g_server_ready;
-// Master switch mirrored in the native layer. When false the live message store still advances
-// its watermark (so re-enabling does not replay the gap) but publishes nothing to the bus.
-extern volatile bool g_module_enabled;
+// The listener is ready to serve. The keeper exposes this to distinguish a port conflict.
+bool ServerReady();
+void SetServerReady(bool ready);
+// While disabled the live store advances its watermark without publishing events.
+bool ModuleEnabled();
+void SetModuleEnabled(bool enabled);
 // Open /v1/events WebSocket clients (not transient HTTP requests). The in-process keeper uses
 // it the way satori-qq uses its connection count: to keep the Wi-Fi radio out of screen-off
 // power save while a Satori client is actually attached, and to show it on the notification.

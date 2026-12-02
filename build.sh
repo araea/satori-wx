@@ -6,7 +6,7 @@ R=${SATORI_WX_ROOT:-$SCRIPT_DIR}
 OUT=${SATORI_WX_OUT:-$R/build}
 CXX=${CXX:-clang++}
 CC=${CC:-clang}
-if [ $# -gt 1 ]; then echo "usage: $0" >&2; exit 2; fi
+if [ $# -ne 0 ]; then echo "usage: $0" >&2; exit 2; fi
 mkdir -p "$OUT"
 OUT=$(CDPATH='' cd -- "$OUT" && pwd)
 VERSION=$(sed -n 's/^version=//p' "$R/module.prop")
@@ -23,7 +23,7 @@ SERVER_CORE=(server protocol multipart upload_stream tempstore webhook)
 MODULE_ONLY=(
     module wx_account wx_adapter wx_live wx_watch wx_store wx_backend wx_capabilities
     wx_send wx_send_media wx_names mp4_probe wx_voice audio_pcm wx_forward wx_room wx_pat
-    wx_message wx_events wx_media media xml_lite wx_keepalive wx_key wcdb wx_paths
+    wx_message wx_events wx_media media xml_lite wx_keepalive wx_key wcdb
     wx_discover wx_derive wx_dex
 )
 sources() {
@@ -33,7 +33,9 @@ sources() {
 mapfile -t CORE < <(sources "${SERVER_CORE[@]}")
 mapfile -t MODULE < <(sources "${MODULE_ONLY[@]}")
 "$CXX" "${FLAGS[@]}" -shared "${MODULE[@]}" "${CORE[@]}" "$WORK/cjson.o" \
-    -Wl,--no-undefined,-z,relro,-z,now -llog -ldl -o "$WORK/module/zygisk/arm64-v8a.so"
+    -Wl,--no-undefined,-z,relro,-z,now,-z,max-page-size=16384 \
+    -Wl,--version-script="$R/native/zygisk.map" -llog -ldl \
+    -o "$WORK/module/zygisk/arm64-v8a.so"
 "$CXX" "${FLAGS[@]}" "$R/tools/device_verify.cpp" "${CORE[@]}" "$WORK/cjson.o" -Wl,--no-undefined -o "$OUT/satori-wx-check"
 "$CXX" "${FLAGS[@]}" "$R/tools/account_probe.cpp" "$R/native/wx_account.cpp" "$R/native/protocol.cpp" \
     "$R/native/wx_capabilities.cpp" "$WORK/cjson.o" -Wl,--no-undefined -o "$OUT/satori-wx-account"
@@ -41,11 +43,14 @@ mapfile -t MODULE < <(sources "${MODULE_ONLY[@]}")
 "$CXX" "${FLAGS[@]}" "$R/tools/wxnames_check.cpp" "$R/native/wx_derive.cpp" "$R/native/wx_dex.cpp" "$R/native/wx_names.cpp" \
     -Wl,--no-undefined -ldl -o "$OUT/wxnames_check"
 cp "$R/module.prop" "$R/customize.sh" "$R/service.sh" "$R/action.sh" "$R/uninstall.sh" "$R/ctl.sh" "$R/tools/wxguard.sh" "$WORK/module/"
+# The module contains no system overlay; Zygisk Next loads the ABI-specific library directly.
+touch "$WORK/module/skip_mount"
 chmod 0755 "$WORK/module/service.sh" "$WORK/module/action.sh" "$WORK/module/uninstall.sh" "$WORK/module/ctl.sh" "$WORK/module/wxguard.sh"
 # 模块管理页：KernelSU / APatch 在模块列表里直接打开 webroot/index.html。
 cp -r "$R/webroot" "$WORK/module/webroot"
 mkdir -p "$WORK/module/licenses"
 cp "$R/native/vendor/cjson/LICENSE" "$WORK/module/licenses/cJSON.txt"
+sed -n '1,/^ \*\//p' "$R/native/zygisk.hpp" > "$WORK/module/licenses/Zygisk-API.txt"
 patchelf --remove-rpath "$WORK/module/zygisk/arm64-v8a.so"
 patchelf --remove-rpath "$OUT/satori-wx-check"; patchelf --remove-rpath "$OUT/satori-wx-account"; patchelf --remove-rpath "$OUT/satori-wx-wcdb"
 python3 "$R/tools/check-native.py" "$WORK/module/zygisk/arm64-v8a.so"

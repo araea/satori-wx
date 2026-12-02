@@ -332,6 +332,12 @@ void TestAdapterTransitions() {
     Check(root && !strcmp(String(root, "type"), "login-added"), "switch adds new identity");
     Check(root && Number(cJSON_GetObjectItemCaseSensitive(root, "login"), "sn") == 2, "new sn allocated");
     cJSON_Delete(root);
+    satori::AdapterReset(adapter);
+    Check(satori::AdapterRefresh(adapter), "refresh into a new hub");
+    Check(TakeEvent(bus, event), "unchanged login is republished to the new hub");
+    root = cJSON_Parse(event);
+    Check(root && !strcmp(String(root, "type"), "login-added"), "new hub gets login-added");
+    cJSON_Delete(root);
     // Logout clears the identity -> removal.
     Check(fixture.Main("<boolean name=\"isLogin\" value=\"false\" />\n"), "logout");
     Check(satori::AdapterRefresh(adapter), "refresh after logout");

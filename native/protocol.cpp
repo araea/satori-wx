@@ -11,15 +11,20 @@
 
 namespace satori {
 volatile int g_login_count = 0;
-volatile bool g_server_ready = false;
-volatile bool g_module_enabled = true;
 volatile int g_client_count = 0;
 namespace {
+bool g_server_ready = false;
+bool g_module_enabled = true;
 StateListener g_state_listener = nullptr;
 pthread_mutex_t g_login_mu = PTHREAD_MUTEX_INITIALIZER;
 char g_primary_id[128] = {};
 char g_primary_name[128] = {};
 } // namespace
+bool ServerReady() { return __atomic_load_n(&g_server_ready, __ATOMIC_RELAXED); }
+void SetServerReady(bool ready) { __atomic_store_n(&g_server_ready, ready, __ATOMIC_RELAXED); }
+bool ModuleEnabled() { return __atomic_load_n(&g_module_enabled, __ATOMIC_RELAXED); }
+void SetModuleEnabled(bool enabled) { __atomic_store_n(&g_module_enabled, enabled, __ATOMIC_RELAXED); }
+
 void SetStateListener(StateListener listener) { g_state_listener = listener; }
 void NotifyStateChanged() {
     const StateListener listener = g_state_listener;

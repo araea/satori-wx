@@ -716,7 +716,7 @@ void Notify(JNIEnv *env, bool verify) {
 
     KeepaliveInputs in{};
     in.online = g_login_count > 0;
-    in.listening = g_server_ready;
+    in.listening = ServerReady();
     in.clients = g_client_count > 0 ? g_client_count : 0;
     in.port = g_port;
     in.send_state = g_send_state;
@@ -839,7 +839,7 @@ cJSON *BuildState(long long changed_at_ms) {
     cJSON_AddStringToObject(root, "version", SATORI_WX_VERSION);
     cJSON_AddNumberToObject(root, "pid", static_cast<double>(getpid()));
     cJSON_AddNumberToObject(root, "port", g_port);
-    cJSON_AddBoolToObject(root, "listening", g_server_ready);
+    cJSON_AddBoolToObject(root, "listening", ServerReady());
     cJSON_AddBoolToObject(root, "enabled", g_enabled);
     char id[128], name[128];
     const bool online = PrimaryLogin(id, sizeof(id), name, sizeof(name));
@@ -851,7 +851,7 @@ cJSON *BuildState(long long changed_at_ms) {
     }
     cJSON_AddNumberToObject(root, "clients", g_client_count > 0 ? g_client_count : 0);
     cJSON_AddNumberToObject(root, "serving_since",
-                            static_cast<double>(g_login_count > 0 && g_server_ready ? g_serving_wall_ms : 0));
+                            static_cast<double>(g_login_count > 0 && ServerReady() ? g_serving_wall_ms : 0));
     SendStatus send{};
     SendStatusGet(&send);
     cJSON *sender = cJSON_AddObjectToObject(root, "send");
@@ -958,7 +958,7 @@ void Pass() {
         return;
     }
     const bool online = g_login_count > 0;
-    const bool serving = online && g_server_ready;
+    const bool serving = online && ServerReady();
     pthread_mutex_lock(&g_mu);
     if (serving && !g_was_serving) {
         g_serving_since_ms = now;

@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -27,16 +28,41 @@ namespace {
 satori::Config g_config;
 satori::EventBus *g_bus = nullptr;
 char g_data_dir[256] = {};
-void *g_vm = nullptr;
 constexpr unsigned kAccountIntervalMs = 3000;
+constexpr char kHostPackage[] = "com.tencent.mm";
+constexpr char kPrimaryData[] = "/data/user/0/com.tencent.mm";
+constexpr char kPrimaryDataAlias[] = "/data/data/com.tencent.mm";
 
-// Master switch. ctl.sh writes <WeChat data>/files/.svc/enabled; a 1-second gate thread mirrors it
-// here, so toggling never needs a WeChat restart.
-volatile bool g_enabled_flag = true;
-// Serialises start/stop against the gate thread. The server itself is stopped through its pipe.
+// A stop request doesn't release ownership of the listener: only the worker can do that.
+// The gate waits for that handoff before resetting the server's stop pipe and restarting.
 pthread_mutex_t g_gate_mu = PTHREAD_MUTEX_INITIALIZER;
 bool g_aux_started = false;
-volatile bool g_serving = false;
+bool g_serving = false;
+unsigned g_server_epoch = 0;
+
+bool Matches(JNIEnv *env, jstring value, const char *expected, const char *alias = nullptr) {
+    if (!value || env->ExceptionCheck()) return false;
+    const char *text = env->GetStringUTFChars(value, nullptr);
+    if (!text) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
+    const bool matches = !strcmp(text, expected) || (alias && !strcmp(text, alias));
+    env->ReleaseStringUTFChars(value, text);
+    return matches;
+}
+
+bool ReadModuleConfig(zygisk::Api *api) {
+    const int dir = api->getModuleDir();
+    if (dir < 0) return false;
+    const int fd = openat(dir, "satori-wx.conf", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    close(dir);
+    if (fd < 0) return false;
+    struct stat st{};
+    const bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && satori::ReadConfig(fd, &g_config);
+    close(fd);
+    return valid;
+}
 
 bool ReadEnabled(const char *dir) {
     if (!dir || !*dir) return true;
@@ -159,37 +185,40 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
 }
 
 void *Serve(void *) {
-    pthread_setname_np(pthread_self(), "pool-6-thread-1");
-    if (!g_bus) {
-        g_serving = false;
-        return nullptr;
-    }
+    pthread_setname_np(pthread_self(), "satori-wx-http");
     const int listener = satori::Listen(g_config);
     if (listener < 0) {
         __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "listen failed: %s", strerror(errno));
-        g_serving = false;
-        return nullptr;
+    } else {
+        __android_log_print(ANDROID_LOG_INFO, "SatoriWx", "native Satori listening at 127.0.0.1:%u", g_config.port);
+        satori::Run(listener, g_config, g_bus, satori::WeChatBackend());
     }
-    satori::g_server_ready = true;
-    satori::NotifyStateChanged();
-    __android_log_print(ANDROID_LOG_INFO, "SatoriWx", "native Satori listening at 127.0.0.1:%u", g_config.port);
-    satori::Run(listener, g_config, g_bus, satori::WeChatBackend());
+    pthread_mutex_lock(&g_gate_mu);
     g_serving = false;
+    pthread_mutex_unlock(&g_gate_mu);
     return nullptr;
 }
 
 void *WatchAccount(void *) {
-    pthread_setname_np(pthread_self(), "pool-6-thread-2");
+    pthread_setname_np(pthread_self(), "satori-wx-acct");
     satori::Adapter *adapter = satori::CreateAdapter(g_data_dir, g_bus);
     if (!adapter) {
         __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "account adapter not started");
         return nullptr;
     }
+    unsigned last_epoch = 0;
     for (;;) {
-        // While switched off the identity is not refreshed and no login event is published; the
-        // first pass after enabling reads the current account and announces it.
-        if (g_enabled_flag && !satori::AdapterRefresh(adapter))
-            __android_log_print(ANDROID_LOG_WARN, "SatoriWx", "account prefs unavailable; keeping last snapshot");
+        if (satori::ModuleEnabled() && satori::ServerReady()) {
+            pthread_mutex_lock(&g_gate_mu);
+            const unsigned epoch = g_server_epoch;
+            pthread_mutex_unlock(&g_gate_mu);
+            if (epoch != last_epoch) {
+                satori::AdapterReset(adapter); // publish login-added into the new, empty hub
+                last_epoch = epoch;
+            }
+            if (!satori::AdapterRefresh(adapter))
+                __android_log_print(ANDROID_LOG_WARN, "SatoriWx", "account prefs unavailable; keeping last snapshot");
+        }
         const timespec delay{kAccountIntervalMs / 1000, static_cast<long>(kAccountIntervalMs % 1000) * 1000000};
         nanosleep(&delay, nullptr);
     }
@@ -204,13 +233,10 @@ bool StartAux() {
         return false;
     }
     g_aux_started = true;
-    if (!g_data_dir[0]) {
-        __android_log_print(ANDROID_LOG_WARN, "SatoriWx", "app data directory unknown; account identity unavailable");
-        return true;
-    }
     pthread_t account;
-    if (pthread_create(&account, nullptr, WatchAccount, nullptr))
-        __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "account thread creation failed: %s", strerror(errno));
+    const int error = pthread_create(&account, nullptr, WatchAccount, nullptr);
+    if (error)
+        __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "account thread creation failed: %s", strerror(error));
     else
         pthread_detach(account);
     if (!satori::StartLiveStore(g_data_dir, g_bus, 1))
@@ -228,46 +254,40 @@ void StartServing() {
         pthread_mutex_unlock(&g_gate_mu);
         return;
     }
-    g_enabled_flag = true;
-    satori::g_module_enabled = true;
-    satori::KeepaliveSetEnabled(true);
     satori::Begin();
     g_serving = true;
     pthread_t server;
-    if (pthread_create(&server, nullptr, Serve, nullptr)) {
+    const int error = pthread_create(&server, nullptr, Serve, nullptr);
+    if (error) {
         g_serving = false;
-        __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "server thread creation failed: %s", strerror(errno));
+        __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "server thread creation failed: %s", strerror(error));
     } else {
+        ++g_server_epoch;
         pthread_detach(server);
     }
     pthread_mutex_unlock(&g_gate_mu);
 }
 
-void StopServing() {
-    pthread_mutex_lock(&g_gate_mu);
-    g_enabled_flag = false;
-    satori::g_module_enabled = false;
-    g_serving = false;
-    pthread_mutex_unlock(&g_gate_mu);
-    satori::Stop(); // wakes a running Run(): closes the port and every client
-    satori::KeepaliveSetEnabled(false);
-}
-
-// One wake per second while watching; this is the only thread left when the switch is off.
 void *Gate(void *) {
-    pthread_setname_np(pthread_self(), "pool-6-thread-3");
-    bool last = g_enabled_flag;
+    pthread_setname_np(pthread_self(), "satori-wx-gate");
+    bool last = satori::ModuleEnabled();
+    unsigned retry_in = 5;
     for (;;) {
         const timespec delay{1, 0};
         nanosleep(&delay, nullptr);
         const bool now = ReadEnabled(g_data_dir);
-        if (now == last) continue;
-        last = now;
-        __android_log_print(ANDROID_LOG_INFO, "SatoriWx", "master switch -> %s", now ? "on" : "off");
-        if (now)
+        if (now != last) {
+            last = now;
+            satori::SetModuleEnabled(now);
+            satori::KeepaliveSetEnabled(now);
+            __android_log_print(ANDROID_LOG_INFO, "SatoriWx", "master switch -> %s", now ? "on" : "off");
+            if (!now) satori::Stop();
+            retry_in = 1;
+        }
+        if (now && --retry_in == 0) {
             StartServing();
-        else
-            StopServing();
+            retry_in = 5;
+        }
     }
     return nullptr;
 }
@@ -279,74 +299,56 @@ public:
         env_ = env;
     }
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
-        if (args && args->nice_name && !env_->ExceptionCheck()) {
-            const char *name = env_->GetStringUTFChars(args->nice_name, nullptr);
-            target_ = name && strcmp(name, "com.tencent.mm") == 0;
-            if (name) env_->ReleaseStringUTFChars(args->nice_name, name);
-            if (env_->ExceptionCheck()) env_->ExceptionClear();
+        configured_ = false;
+        // The WebUI and boot service manage Android user 0. Don't let another profile's
+        // process contend for the same loopback listener or receive the module token.
+        if (!args || args->uid < 10000 || args->uid >= 20000 || (args->is_child_zygote && *args->is_child_zygote) ||
+            !Matches(env_, args->nice_name, kHostPackage) ||
+            !Matches(env_, args->app_data_dir, kPrimaryData, kPrimaryDataAlias) ||
+            (api_->getFlags() & zygisk::PROCESS_ON_DENYLIST)) {
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
         }
-        if (target_ && args->app_data_dir && !env_->ExceptionCheck()) {
-            // Copy the path before specialization: the account watcher runs after it.
-            const char *dir = env_->GetStringUTFChars(args->app_data_dir, nullptr);
-            if (dir) {
-                if (strlen(dir) < sizeof(g_data_dir)) strcpy(g_data_dir, dir);
-                env_->ReleaseStringUTFChars(args->app_data_dir, dir);
-            }
-            if (env_->ExceptionCheck()) env_->ExceptionClear();
+        // Only the config needs the pre-specialization Zygisk API. No worker or hook runs here.
+        configured_ = ReadModuleConfig(api_);
+        if (!configured_) {
+            __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "missing or invalid satori-wx.conf; server disabled");
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
         }
-        if (target_) {
-            // Read configuration while the module directory is still accessible.
-            const int dir = api_->getModuleDir();
-            const int fd =
-                dir >= 0 ? openat(dir, "satori-wx.conf", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
-            configured_ = fd >= 0 && satori::ReadConfig(fd, &g_config);
-            if (fd >= 0) close(fd);
-            if (dir >= 0) close(dir);
-            if (!configured_)
-                __android_log_print(ANDROID_LOG_ERROR, "SatoriWx",
-                                    "missing or invalid satori-wx.conf; server disabled");
-            if (g_data_dir[0]) {
-                char temp_dir[300];
-                satori::StorePath(temp_dir, sizeof(temp_dir), g_data_dir, "tmp");
-                satori::SetTempDir(temp_dir);
-            }
-            // Received-media links are signed with a key derived from the token, and served by
-            // the store-backed resolver; nothing verifies until the token is known.
-            if (configured_) satori::MediaSetSecret(g_config.token);
-            satori::SetMediaResolver(satori::WeChatMediaResolver);
-            satori::SetStatusProvider(AddBackendStatus);
-            satori::SetWakelockProvider(satori::KeepaliveWakelock);
-            satori::SetPatProvider(satori::PatDispatch);
-        }
-        if (!target_ || !configured_) api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
-        // 痕迹层：先把旧版本的开关搬进 .svc，再清掉 files/ 下所有带模块名的条目。放在配置检查
-        // 之前：配置坏了不启动服务，也不该把旧痕迹留在宿主目录里。只在 app 进程里做——
-        // preAppSpecialize 时还在 zygote 域，写不了微信的数据目录。
-        if (g_data_dir[0] && satori::MigrateLegacy(g_data_dir) < 0)
-            __android_log_print(ANDROID_LOG_WARN, "SatoriWx", "cannot create state directory");
-        if (!target_ || !configured_) return;
-        // The sender needs the process JavaVM; classes are resolved lazily on first use.
+        if (!configured_) return;
         JavaVM *vm = nullptr;
-        if (env_->GetJavaVM(&vm) == JNI_OK) {
-            g_vm = vm;
-            satori::SendInit(vm);
-            satori::DiscoverInit(vm, g_data_dir);
-        } else
-            __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "GetJavaVM failed; message sender disabled");
+        if (env_->GetJavaVM(&vm) != JNI_OK || !vm) {
+            __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "GetJavaVM failed; server disabled");
+            return;
+        }
+        strcpy(g_data_dir, kPrimaryData);
+        if (!satori::EnsureStoreDir(g_data_dir))
+            __android_log_print(ANDROID_LOG_WARN, "SatoriWx", "state directory not available yet");
+        char temp_dir[300];
+        satori::StorePath(temp_dir, sizeof(temp_dir), g_data_dir, "tmp");
+        satori::SetTempDir(temp_dir);
+        satori::MediaSetSecret(g_config.token);
+        satori::SetMediaResolver(satori::WeChatMediaResolver);
+        satori::SetStatusProvider(AddBackendStatus);
+        satori::SetWakelockProvider(satori::KeepaliveWakelock);
+        satori::SetPatProvider(satori::PatDispatch);
+        satori::SendInit(vm);
+        satori::DiscoverInit(vm, g_data_dir);
         // Key capture is installed even while switched off: WeChat registers its SQLCipher key
         // during startup, and enabling later must not wait for the next process restart.
-        if (g_data_dir[0]) satori::KeyCaptureStart(vm, g_data_dir);
-        g_enabled_flag = ReadEnabled(g_data_dir);
-        satori::g_module_enabled = g_enabled_flag;
+        satori::KeyCaptureStart(vm, g_data_dir);
+        const bool enabled = ReadEnabled(g_data_dir);
+        satori::SetModuleEnabled(enabled);
         // The keeper always starts: when disabled it runs one shutdown pass, cancels any leftover
         // entry, releases the locks and publishes {"enabled":false} in the state file.
-        satori::KeepaliveStart(vm, g_config, g_data_dir, 0, g_enabled_flag);
-        if (g_enabled_flag) StartServing();
+        satori::KeepaliveStart(vm, g_config, g_data_dir, 0, enabled);
+        if (enabled) StartServing();
         pthread_t gate;
-        if (pthread_create(&gate, nullptr, Gate, nullptr))
-            __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "gate thread creation failed: %s", strerror(errno));
+        const int error = pthread_create(&gate, nullptr, Gate, nullptr);
+        if (error)
+            __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "gate thread creation failed: %s", strerror(error));
         else
             pthread_detach(gate);
     }
@@ -357,7 +359,7 @@ public:
 private:
     zygisk::Api *api_ = nullptr;
     JNIEnv *env_ = nullptr;
-    bool target_ = false, configured_ = false;
+    bool configured_ = false;
 };
 } // namespace
 REGISTER_ZYGISK_MODULE(WxServerModule)

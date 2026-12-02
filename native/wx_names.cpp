@@ -1,24 +1,17 @@
 #include "wx_names.h"
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 namespace satori {
 namespace {
-const WxNames k79 = {"8.0.79",
-                     {
-#define X(key, v78, v79) v79,
-                         WX_NAME_LIST(X)
+constexpr WxNames kBuiltin = {kWxBuiltinLabel,
+                              {
+#define X(key, value) value,
+                                  WX_NAME_LIST(X)
 #undef X
-                     }};
-const WxNames k78 = {"8.0.78",
-                     {
-#define X(key, v78, v79) v78,
-                         WX_NAME_LIST(X)
-#undef X
-                     }};
-const char *const kIds[kWxKeyCount] = {
-#define X(key, v78, v79) #key,
+                              }};
+constexpr const char *kIds[kWxKeyCount] = {
+#define X(key, value) #key,
     WX_NAME_LIST(X)
 #undef X
 };
@@ -26,44 +19,46 @@ const char *const kIds[kWxKeyCount] = {
 // The discovered set is built once, published by a single pointer store and never modified again, so a
 // sender that already holds a reference to an older one is not disturbed. A replaced set is leaked: it is
 // a few kilobytes and replaced at most a few times per process.
-pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-const WxNames *volatile g_found = nullptr;
+const WxNames *g_found = nullptr;
+const WxNames *Discovered() { return __atomic_load_n(&g_found, __ATOMIC_ACQUIRE); }
 } // namespace
 
-int WxNamesCount() { return g_found ? 3 : 2; }
+int WxNamesCount() { return Discovered() ? 2 : 1; }
 
 const WxNames &WxNamesAt(int index) {
-    const WxNames *found = g_found;
-    if (found) {
-        if (index == 0) return *found;
-        --index;
-    }
-    return index == 0 ? k79 : k78;
+    const WxNames *found = Discovered();
+    return index == 0 && found ? *found : kBuiltin;
 }
 
-const WxNames &WxNamesNewestBuiltin() { return k79; }
+const WxNames &WxNamesNewestBuiltin() { return kBuiltin; }
 
 const WxNames *WxNamesByLabel(const char *label) {
     if (!label) return nullptr;
-    for (int i = 0; i < WxNamesCount(); ++i) {
-        const WxNames &set = WxNamesAt(i);
-        if (set.label && !strcmp(set.label, label)) return &set;
-    }
-    return nullptr;
+    const WxNames *found = Discovered();
+    if (found && !strcmp(found->label, label)) return found;
+    return !strcmp(kBuiltin.label, label) ? &kBuiltin : nullptr;
 }
 
 bool WxNamesInstall(const char *label, const char *const *values) {
     if (!values) return false;
-    for (int i = 0; i < kWxKeyCount; ++i)
-        if (!values[i] || !*values[i]) return false;
     WxNames *set = static_cast<WxNames *>(calloc(1, sizeof(WxNames)));
     if (!set) return false;
     set->label = strdup(label && *label ? label : "discovered");
-    for (int i = 0; i < kWxKeyCount; ++i) set->value[i] = strdup(values[i]);
-    pthread_mutex_lock(&g_mu);
-    g_found = set;
-    pthread_mutex_unlock(&g_mu);
-    return true;
+    int i = 0;
+    if (set->label) {
+        while (i < kWxKeyCount && values[i] && *values[i]) {
+            if (!(set->value[i] = strdup(values[i]))) break;
+            ++i;
+        }
+    }
+    if (i == kWxKeyCount) {
+        __atomic_store_n(&g_found, set, __ATOMIC_RELEASE);
+        return true;
+    }
+    while (i > 0) free(const_cast<char *>(set->value[--i]));
+    free(const_cast<char *>(set->label));
+    free(set);
+    return false;
 }
 
 const char *WxKeyId(WxKey key) { return key >= 0 && key < kWxKeyCount ? kIds[key] : ""; }

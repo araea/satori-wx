@@ -17,8 +17,8 @@ void Check(bool ok, const char *what) {
 
 int main() {
     using namespace satori;
-    Check(WxNamesCount() == 2, "two built-in sets at first");
-    Check(!strcmp(WxNamesAt(0).label, "8.0.79") && !strcmp(WxNamesAt(1).label, "8.0.78"), "newest build first");
+    Check(WxNamesCount() == 1, "only the supported build is built in");
+    Check(!strcmp(WxNamesAt(0).label, "8.0.80"), "built-in is WeChat 8.0.80");
     for (int set = 0; set < WxNamesCount(); ++set) {
         for (int key = 0; key < kWxKeyCount; ++key) {
             char what[160];
@@ -35,17 +35,11 @@ int main() {
     }
     Check(WxKeyByName("NoSuchKey") == -1 && WxKeyByName(nullptr) == -1, "unknown key id");
 
-    // Class names stay dotted in the table, descriptors use slashes: the two sets must agree about it.
-    for (int set = 0; set < WxNamesCount(); ++set) {
-        const char *cls = WxNamesAt(set).value[kSendSceneCls];
-        Check(strchr(cls, '.') && !strchr(cls, '/'), "class names are dotted");
-        const char *desc = WxNamesAt(set).value[kImageSendDesc];
-        Check(desc[0] == '(' && !strchr(desc, '.'), "descriptors use slashes");
-    }
-    // The two builds differ where they are known to differ, and agree where they are not.
-    Check(strcmp(WxNamesAt(0).value[kSendSceneCls], WxNamesAt(1).value[kSendSceneCls]) != 0,
-          "the send scene was renamed");
-    Check(!strcmp(WxNamesAt(0).value[kRevokeCls], WxNamesAt(1).value[kRevokeCls]), "the revoke scene was not");
+    const WxNames &builtin = WxNamesNewestBuiltin();
+    const char *cls = builtin.value[kSendSceneCls];
+    Check(strchr(cls, '.') && !strchr(cls, '/'), "class names are dotted");
+    const char *desc = builtin.value[kImageSendDesc];
+    Check(desc[0] == '(' && !strchr(desc, '.'), "descriptors use slashes");
 
     char buffer[64];
     Check(!strcmp(WxSlash("com.tencent.mm.network.s", buffer, sizeof(buffer)), "com/tencent/mm/network/s"),
@@ -60,10 +54,9 @@ int main() {
     for (int key = 0; key < kWxKeyCount; ++key) values[key] = WxNamesAt(0).value[key];
     values[kSendSceneCls] = "zz.top";
     Check(WxNamesInstall("test", values), "install a discovered set");
-    Check(WxNamesCount() == 3 && !strcmp(WxNamesAt(0).label, "test") &&
-              !strcmp(WxNamesAt(0).value[kSendSceneCls], "zz.top") && !strcmp(WxNamesAt(1).label, "8.0.79") &&
-              !strcmp(WxNamesAt(2).label, "8.0.78"),
-          "it comes first, the built-ins follow");
+    Check(WxNamesCount() == 2 && !strcmp(WxNamesAt(0).label, "test") &&
+              !strcmp(WxNamesAt(0).value[kSendSceneCls], "zz.top") && &WxNamesAt(1) == &builtin,
+          "it comes first, the built-in follows");
     values[kRevokeCls] = "";
     Check(!WxNamesInstall("bad", values) && !strcmp(WxNamesAt(0).label, "test"), "an incomplete set is refused");
 

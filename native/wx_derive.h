@@ -8,12 +8,12 @@
 // WeChat is re-obfuscated on every release, so class names move. What stays is what the code says:
 // log tags, cgi paths, the shape of constructors and methods, and who refers to whom. The rules start
 // at those anchors, walk the relations to the classes around them, and read member names off the dex.
-// The previous build table is used only to choose between candidates of the same shape, never to
+// The built-in table is used only to choose between candidates of the same shape, never to
 // invent a name.
 //
 // A key that no rule can derive is carried over from the previous set: MsgInfoIsSendField is a field
 // of a library class (not obfuscated), and ThreadLooper is a behaviour switch that the next build
-// inherits (8.0.78 needs a prepared Looper, 8.0.79 is hurt by one; see wx_send.cpp EnsureLooper).
+// inherits (8.0.80 does not prepare a Looper; see wx_send.cpp EnsureLooper).
 namespace satori {
 
 // The longest value is the video cross-object constructor (about 120 characters).

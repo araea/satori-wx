@@ -41,6 +41,9 @@ build server - server protocol multipart upload_stream tempstore webhook wx_acco
     tests/server_main.cpp cjson
 python3 "$R/tests/server_test.py" "$OUT/server"
 
+build server-lifecycle-test - server protocol multipart upload_stream tempstore webhook tests/server_lifecycle_test.cpp cjson
+timeout 10 "$OUT/server-lifecycle-test"
+
 build account-test - tests/account_test.cpp wx_account wx_adapter protocol wx_capabilities cjson
 "$OUT/account-test"
 

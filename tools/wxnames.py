@@ -27,17 +27,12 @@ def table(path=HEADER):
     text = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
     text = re.sub(r'//[^\n]*', '', text)
     text = re.sub(r'\\\n', ' ', text)
-    out = {'8.0.78': {}, '8.0.79': {}}
-    order = []
-
-    def lit(s):
-        return ''.join(re.findall(r'"([^"]*)"', s))
-
-    for m in re.finditer(r'X\((\w+),\s*((?:"[^"]*"\s*)+),\s*((?:"[^"]*"\s*)+)\)', text):
-        order.append(m.group(1))
-        out['8.0.78'][m.group(1)] = lit(m.group(2))
-        out['8.0.79'][m.group(1)] = lit(m.group(3))
-    return out, order
+    label = re.search(r'kWxBuiltinLabel\[\]\s*=\s*"([^"]+)"', text).group(1)
+    values = {
+        m.group(1): ''.join(re.findall(r'"([^"]*)"', m.group(2)))
+        for m in re.finditer(r'X\((\w+),\s*((?:"[^"]*"\s*)+)\)', text)
+    }
+    return {label: values}, list(values)
 
 
 def dotted(desc):
@@ -166,12 +161,20 @@ class Finder:
             step()
         return self.r
 
-    def service_of(self, impl):
+    def service_of(self, impl, prefer_owner=False):
         """The service interface an implementation class is registered under: the interface that is itself
         a service (reaches the type the locator hands out)."""
         root = ret(self.r['LocatorGetDesc']) if 'LocatorGetDesc' in self.r else None
         found = [i for i in self.c[impl]['ifaces'] if root and self.is_a(i, root) and i != root]
-        return found[0] if len(found) == 1 else None
+        if len(found) == 1:
+            return found[0]
+        if prefer_owner:
+            owners = [i for i in found if any(
+                len(args) >= 3 and args[0] == i and args[-2:] == ['I', 'Ljava/lang/Object;']
+                for _, proto, _ in self.methods(i, static=True) for args in [params(proto)])]
+            if len(owners) == 1:
+                return owners[0]
+        return None
 
     def member(self, key, desc_key, cls, kind, pattern, static=None, up=False, fallback=None):
         """Name (and descriptor) of the one member of `cls` that has this shape; the previous build's name
@@ -321,15 +324,16 @@ class Finder:
             self.member('PrepareName', None, found[0], 'm', '()V', static=True)
 
     def image(self):
-        flow = '(L*;)Lkotlinx/coroutines/flow/*;'
         impls = [c for c in self.anchor('MicroMsg.ImgUpload.MsgImgFeatureService')
                  if sum(1 for n, p, f in self.methods(c, static=False) if re.fullmatch(r'\(L[^;]*;\)Lkotlinx/coroutines/flow/[^;]*;', p)) == 1]
         if len(impls) != 1:
             return self.fail('ImageServiceCls', 'image service candidates: %d' % len(impls))
         impl = impls[0]
-        service = self.service_of(impl)
+        service = self.service_of(impl, prefer_owner=True)
         if service:
             self.cls_key('ImageServiceCls', service)
+        else:
+            self.fail('ImageServiceCls', 'ambiguous image service interface')
         for n, p, f in self.methods(impl, static=False):
             if re.fullmatch(r'\(L[^;]*;\)Lkotlinx/coroutines/flow/[^;]*;', p):
                 self.set('ImageSendName', n)
@@ -496,19 +500,20 @@ class Finder:
 CARRIED = ('ThreadLooper', 'MsgInfoIsSendField')
 
 
-def derive(apk, hints='8.0.79'):
+def derive(apk, hints=None):
     sets, order = table()
+    builtin = next(iter(sets.values()))
     index = wxindex.load(apk)
-    finder = Finder(index, sets[hints] if hints else {})
+    finder = Finder(index, sets[hints] if hints else builtin)
     found = finder.run()
     for key in CARRIED:
-        found.setdefault(key, 'field_isSend' if key == 'MsgInfoIsSendField' else sets[hints][key])
+        found.setdefault(key, builtin[key])
     return found, finder.why, sets, order
 
 
 def main():
     apk = sys.argv[1]
-    hints = ([a.split('=')[1] for a in sys.argv if a.startswith('--hints=')] or ['8.0.79'])[0]
+    hints = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--hints=')), None)
     found, why, sets, order = derive(apk, hints or None)
     for key in order:
         mark = ''

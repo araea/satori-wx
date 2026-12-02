@@ -1,14 +1,13 @@
 #!/system/bin/sh
-# Boot hook. Restores the root-side keep-alive guard (wxguard) and, when deployment tooling
-# has armed it, runs the one-shot acceptance check.
+# Boot hook. Restore the keep-alive guard from this release, not a stale copy.
 MODDIR=${0%/*}
-GUARD=/data/adb/satori-wx/wxguard.sh
-mkdir -p /data/adb/satori-wx 2>/dev/null
-cp -f "$MODDIR/wxguard.sh" "$GUARD" 2>/dev/null
-chmod 0755 "$GUARD" 2>/dev/null
-[ -x "$GUARD" ] && /system/bin/sh "$GUARD" boot </dev/null >/dev/null 2>&1 &
-
-TASK=/data/adb/satori-wx-research
-if [ -f "$TASK/pending" ] && [ -x "$TASK/verify-onboot.sh" ]; then
-    /system/bin/sh "$TASK/verify-onboot.sh" </dev/null >/dev/null 2>&1 &
+DIR=/data/adb/satori-wx
+GUARD=$DIR/wxguard.sh
+umask 077
+mkdir -p "$DIR" || exit 1
+TMP=$(mktemp "$DIR/.guard-XXXXXX") || exit 1
+if ! cp "$MODDIR/wxguard.sh" "$TMP" || ! chmod 0700 "$TMP" || ! mv -f "$TMP" "$GUARD"; then
+    rm -f "$TMP"
+    exit 1
 fi
+/system/bin/sh "$GUARD" boot </dev/null >/dev/null 2>&1 &
