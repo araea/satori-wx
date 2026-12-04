@@ -1,6 +1,7 @@
 #include "server.h"
 #include "protocol.h"
 #include "multipart.h"
+#include "stealth.h"
 #include "tempstore.h"
 #include "upload_stream.h"
 #include "version.h"
@@ -1092,9 +1093,11 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
     const bool webhook_delete = !strcmp(path, "/v1/meta/webhook.delete");
     const bool wakelock = !strcmp(path, "/v1/internal/wakelock");
     const bool pat = !strcmp(path, "/v1/internal/pat");
+    const bool stealth = !strcmp(path, "/v1/internal/stealth");
     const Method *rpc = !strncmp(path, "/v1/", 4) ? FindMethod(path + 4) : nullptr;
     if (!rpc && !strcmp(path + 4, kAtAllQuota.name)) rpc = &kAtAllQuota;
-    if (!meta && !status && !capabilities && !webhook_create && !webhook_delete && !wakelock && !pat && !rpc) {
+    if (!meta && !status && !capabilities && !webhook_create && !webhook_delete && !wakelock && !pat && !stealth &&
+        !rpc) {
         Reply(c, 404, "Not Found", ERROR_BODY("not_found", "unknown API route"));
         return;
     }
@@ -1140,7 +1143,11 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
         ServeWakelock(x);
     else if (pat)
         ServePat(x);
-    else if (webhook_create || webhook_delete)
+    else if (stealth) {
+        cJSON *result = cJSON_CreateObject();
+        if (result) satori::StealthStatus(result);
+        ReplyOwned(c, result);
+    } else if (webhook_create || webhook_delete)
         ServeWebHook(x, webhook_create);
     else
         ServeMethod(x, *rpc, &uploads, type, data, body_size);

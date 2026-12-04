@@ -21,6 +21,7 @@
 #include "wx_keepalive.h"
 #include "wx_pat.h"
 #include "wx_send.h"
+#include "stealth.h"
 #include <android/log.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -70,11 +71,12 @@ void Status(cJSON *object, bool) {
         cJSON_AddBoolToObject(events, "watching", live.watching);
     }
     satori::KeepaliveStatus(object);
+    satori::StealthStatus(object);
     cJSON_AddStringToObject(object, "dev", "hot-loaded build");
 }
 
 void *Serve(void *) {
-    pthread_setname_np(pthread_self(), "satori-dev");
+    satori::StealthNameCurrentThread();
     const int listener = satori::Listen(g_config);
     if (listener < 0) {
         __android_log_print(ANDROID_LOG_ERROR, "SatoriDev", "listen failed");
@@ -86,7 +88,7 @@ void *Serve(void *) {
 }
 
 void *WatchAccount(void *) {
-    pthread_setname_np(pthread_self(), "satori-dev-acct");
+    satori::StealthNameCurrentThread();
     satori::Adapter *adapter = satori::CreateAdapter(kDataDir, g_bus);
     if (!adapter) return nullptr;
     for (;;) {
@@ -125,7 +127,7 @@ bool CancelNotification(int id) {
 //   cancel <notification id>
 // Replies with one JSON-ish line. Development only.
 void *Control(void *) {
-    pthread_setname_np(pthread_self(), "satori-dev-ctl");
+    satori::StealthNameCurrentThread();
     const int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int one = 1;
     setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -212,7 +214,7 @@ void *Control(void *) {
 }
 
 void *Boot(void *) {
-    pthread_setname_np(pthread_self(), "satori-dev-boot");
+    satori::StealthNameCurrentThread();
     using GetVms = jint (*)(JavaVM **, jsize, jsize *);
     auto get_vms = reinterpret_cast<GetVms>(dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
     if (!get_vms) {
@@ -232,6 +234,7 @@ void *Boot(void *) {
         return nullptr;
     }
     close(fd);
+    satori::StealthInit(kDataDir);
     satori::SetTempDir("/data/user/0/com.tencent.mm/files/satori-wx-tmp-dev");
     satori::MediaSetSecret(g_config.token);
     satori::SetMediaResolver(satori::WeChatMediaResolver);

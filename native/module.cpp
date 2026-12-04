@@ -13,6 +13,7 @@
 #include "media.h"
 #include "wx_paths.h"
 #include "wx_send.h"
+#include "stealth.h"
 #include "version.h"
 #include <android/log.h>
 #include <errno.h>
@@ -139,6 +140,7 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
         cJSON_AddNumberToObject(events, "dropped", static_cast<double>(live.dropped));
     }
     satori::KeepaliveStatus(object);
+    satori::StealthStatus(object);
     if (!capabilities) return;
     // The vocabulary shared with satori-qq's internal/capabilities (adapter, version, platform,
     // standard_methods, unsupported, event_types, message_elements, limits): acumen negotiates
@@ -183,7 +185,7 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
         cJSON_AddNumberToObject(limits, "upload_ttl_seconds", 300);
     }
     // The internal/* routes, named like satori-qq's `actions` so a client checks one list on both.
-    static const char *const kActions[] = {"status", "capabilities", "wakelock", "pat", "at_all_quota"};
+    static const char *const kActions[] = {"status", "capabilities", "wakelock", "pat", "at_all_quota", "stealth"};
     cJSON *actions = cJSON_CreateArray();
     if (actions) {
         cJSON_AddItemToObject(object, "actions", actions);
@@ -198,7 +200,7 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
 }
 
 void *Serve(void *) {
-    pthread_setname_np(pthread_self(), "satori-wx-http");
+    satori::StealthNameCurrentThread();
     const int listener = satori::Listen(g_config);
     if (listener < 0) {
         __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "listen failed: %s", strerror(errno));
@@ -213,7 +215,7 @@ void *Serve(void *) {
 }
 
 void *WatchAccount(void *) {
-    pthread_setname_np(pthread_self(), "satori-wx-acct");
+    satori::StealthNameCurrentThread();
     satori::Adapter *adapter = satori::CreateAdapter(g_data_dir, g_bus);
     if (!adapter) {
         __android_log_print(ANDROID_LOG_ERROR, "SatoriWx", "account adapter not started");
@@ -282,7 +284,7 @@ void StartServing() {
 }
 
 void *Gate(void *) {
-    pthread_setname_np(pthread_self(), "satori-wx-gate");
+    satori::StealthNameCurrentThread();
     bool last = satori::ModuleEnabled();
     unsigned retry_in = 5;
     for (;;) {
@@ -346,6 +348,13 @@ public:
         strcpy(g_data_dir, kPrimaryData);
         if (!satori::EnsureStoreDir(g_data_dir))
             __android_log_print(ANDROID_LOG_WARN, "SatoriWx", "state directory not available yet");
+        // 清掉旧版本留在 files/ 下的名字（satori-wx*）：这一步以前只在测试里跑，
+        // 宿主目录里因此一直留着「这里装过什么」。只删自己的名字，不动宿主的东西。
+        const int legacy = satori::MigrateLegacy(g_data_dir);
+        if (legacy > 0)
+            __android_log_print(ANDROID_LOG_INFO, "SatoriWx", "removed %d legacy footprint entries", legacy);
+        // 痕迹收敛在服务器起来之前做：清环境、收窄自身 RWX、记住数据目录供自检。
+        satori::StealthInit(g_data_dir);
         char temp_dir[300];
         satori::StorePath(temp_dir, sizeof(temp_dir), g_data_dir, "tmp");
         satori::SetTempDir(temp_dir);

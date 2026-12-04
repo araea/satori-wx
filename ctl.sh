@@ -153,6 +153,16 @@ set_enabled() {
     echo ok=1
 }
 
+# 痕迹自检：把服务端的 stealth 段原样打出来（maps/线程名/环境变量/宿主目录/native）。
+stealth() {
+    out=$(api internal/stealth); rc=$?
+    code=$(printf '%s' "$out" | tail -n 1)
+    echo "http=${code:-0}"
+    echo "curl=$rc"
+    [ "$code" = 200 ] && printf '%s' "$out" | sed '$d'
+    return 0
+}
+
 wakelock() {
     case $1 in on) v=true ;; off) v=false ;; *) echo "error=参数须为 on 或 off"; return 2 ;; esac
     out=$(api internal/wakelock "{\"on\":$v}")
@@ -211,6 +221,7 @@ case $1 in
     set-enabled) set_enabled "$2" ;;
     guard) case $2 in start|stop) guard "$2" >/dev/null 2>&1 && echo ok=1 ;; *) exit 2 ;; esac ;;
     wakelock) wakelock "$2" ;;
+    stealth) stealth ;;
     open) open_app ;;
     # 配置只在微信主进程启动时读取：结束并重新打开是让新设置生效的唯一办法。
     restart) am force-stop $PKG; sleep 1; open_app ;;
@@ -219,5 +230,5 @@ case $1 in
     update-install) update_install "$2" "$3" ;;
     reboot) svc power reboot 2>/dev/null || reboot ;;
     purge) purge ;;
-    *) echo "usage: ctl.sh probe|write-conf|set-enabled|guard|wakelock|open|restart|app-settings|update-check|update-install|purge|reboot" >&2; exit 2 ;;
+    *) echo "usage: ctl.sh probe|write-conf|set-enabled|guard|wakelock|stealth|open|restart|app-settings|update-check|update-install|purge|reboot" >&2; exit 2 ;;
 esac

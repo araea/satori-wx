@@ -37,11 +37,11 @@ build() {
     clang++ "${FLAGS[@]}" "${sources[@]}" "${linker[@]}" -o "$OUT/$program"
 }
 
-build server - server protocol multipart upload_stream tempstore webhook wx_account wx_adapter wx_capabilities \
+build server - server protocol multipart upload_stream tempstore webhook stealth wx_account wx_adapter wx_capabilities \
     tests/server_main.cpp cjson
 python3 "$R/tests/server_test.py" "$OUT/server"
 
-build server-lifecycle-test - server protocol multipart upload_stream tempstore webhook tests/server_lifecycle_test.cpp cjson
+build server-lifecycle-test - server protocol multipart upload_stream tempstore webhook stealth tests/server_lifecycle_test.cpp cjson
 timeout 10 "$OUT/server-lifecycle-test"
 
 build account-test - tests/account_test.cpp wx_account wx_adapter protocol wx_capabilities cjson
@@ -74,7 +74,7 @@ build message-test - tests/message_test.cpp wx_message media xml_lite
 "$OUT/message-test"
 
 build capabilities-test "-llog -ldl" tests/capabilities_test.cpp wx_capabilities wx_send wx_names wx_discover wx_derive wx_dex server protocol multipart \
-    upload_stream tempstore webhook wx_account wx_adapter cjson
+    upload_stream tempstore webhook stealth wx_account wx_adapter cjson
 "$OUT/capabilities-test"
 
 build keepalive-test "-llog -ldl" tests/keepalive_test.cpp wx_keepalive wx_send wx_names wx_discover wx_derive wx_dex protocol cjson

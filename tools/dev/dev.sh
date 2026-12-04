@@ -18,7 +18,7 @@ FLAGS=(-std=c++20 -O2 -fPIC -fvisibility=hidden -fno-exceptions -fno-rtti -fno-t
 [ -f "$OUT/cjson.o" ] || "$CC" -std=c11 -O2 -fPIC -fvisibility=hidden -DCJSON_HIDE_SYMBOLS -DCJSON_NESTING_LIMIT=16 \
     -c "$R/native/vendor/cjson/cJSON.c" -o "$OUT/cjson.o"
 [ -x "$OUT/inject" ] && [ "$OUT/inject" -nt "$R/tools/dev/inject.c" ] || "$CC" -O2 -Wall -o "$OUT/inject" "$R/tools/dev/inject.c"
-SRC=(server protocol multipart upload_stream tempstore webhook wx_account wx_adapter wx_live wx_watch wx_store wx_backend wx_capabilities
+SRC=(server protocol multipart upload_stream tempstore webhook stealth wx_account wx_adapter wx_live wx_watch wx_store wx_backend wx_capabilities
      wx_send wx_names wx_discover wx_derive wx_dex wx_room wx_pat wx_message wx_events wx_media media xml_lite wx_keepalive wcdb)
 SRC+=(wx_send_media mp4_probe wx_voice audio_pcm wx_forward)
 FILES=("$R/tools/dev/dev_entry.cpp"); for s in "${SRC[@]}"; do FILES+=("$R/native/$s.cpp"); done
