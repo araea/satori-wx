@@ -529,6 +529,29 @@ int main() {
               "a file is sent under its title");
         Check(strstr(message_content(named, 0), "title=\"季度 报告.pdf\"") != nullptr, "the reply carries the title");
         cJSON_Delete(named.body);
+
+        // A quote is scoped to the text run that follows it. A media element in between ends it,
+        // so the text after the media is an ordinary message (and, with no JVM here, fails at the
+        // real text sender instead of reaching the stubbed reply sender).
+        g_reply_count = 0;
+        g_call_count = 0;
+        snprintf(content, sizeof(content),
+                 "<quote id=\"123\"/><file src=\"internal:wechat/self_wxid/_tmp/%s\" title=\"a.pdf\"/>后面的话",
+                 pdf_name);
+        Outcome lost_quote = Create(content);
+        Check(lost_quote.status == 502 && !strcmp(Code(lost_quote), "send_failed") && g_reply_count == 0,
+              "a quote before a media element is not carried to text after it");
+        cJSON_Delete(lost_quote.body);
+
+        // ...while a quote placed after the media belongs to the text that follows it.
+        g_reply_count = 0;
+        g_call_count = 0;
+        snprintf(content, sizeof(content),
+                 "<file src=\"internal:wechat/self_wxid/_tmp/%s\" title=\"a.pdf\"/><quote id=\"123\"/>收到", pdf_name);
+        Outcome quote_after = Create(content);
+        Check(quote_after.status == 200 && g_call_count == 1 && g_reply_count == 1 && !strcmp(g_last_reply, "收到"),
+              "a quote after a media element attaches to the text that follows");
+        cJSON_Delete(quote_after.body);
         g_call_count = 0;
         snprintf(content, sizeof(content), "<file src=\"internal:wechat/self_wxid/_tmp/%s\"/>", pdf_name);
         Outcome untitled = Create(content);

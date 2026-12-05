@@ -545,18 +545,16 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
     const char *channel_id = Text(request, "channel_id");
     if (!*channel_id || !*content) return {400, nullptr};
     const bool group = strstr(channel_id, "@chatroom") != nullptr;
-    // <quote id="..."/> turns the first text of the request into a reply to that message. WeChat's
-    // reply carries text only, so a request with no text has nothing to attach it to, and a quoted
-    // message that cannot be found just leaves an ordinary message.
+    // <quote id="..."/> turns the text that follows it into a reply to that message. WeChat's reply
+    // carries text only: a picture, voice, video, file or card element between the quote and the text
+    // ends the quote there (no reply bubble can be attached to those), and a quote with no text after
+    // it is simply dropped. This is the same batching rule satori-qq uses for its media elements.
     char quote_id[40] = {};
-    {
-        ImageSpan quote_tag;
-        if (FirstTag(content, "quote", &quote_tag)) TagAttribute(content, quote_tag, "id", quote_id, sizeof(quote_id));
-    }
+    ImageSpan quote_tag{};
+    const bool quote_present = FirstTag(content, "quote", &quote_tag);
+    if (quote_present) TagAttribute(content, quote_tag, "id", quote_id, sizeof(quote_id));
+    const size_t quote_pos = quote_present ? quote_tag.begin : 0;
     bool quote_pending = quote_id[0] != 0;
-    // Only a text message carries the quote. Media elements are sent as they are (WeChat's media
-    // bubbles have their own quote metadata that this adapter does not build), and a quote with no
-    // text at all is simply dropped.
     // Rows this request makes are ours, not the owner's typing: the event poller asks the store.
     struct SendWindow {
         Store *store;
@@ -690,7 +688,9 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
     for (size_t i = 0; i < segment_count; ++i) {
         cJSON *message = nullptr;
         const Segment &segment = segments[i];
+        const bool before_quote = quote_present && segment.end <= quote_pos;
         if (segment.route == Route::Image) {
+            if (quote_pending && !before_quote) quote_pending = false;
             const long long before = StoreWatermark(store);
             SendResult sent = SendImage(channel_id, StoreSelfId(store), segment.path);
             if (!sent.ok) {
@@ -726,6 +726,7 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
             const bool video = segment.route == Route::Video;
             const bool voice = segment.route == Route::Voice;
             const char *what = video ? "video" : voice ? "voice message" : "file";
+            if (quote_pending && !before_quote) quote_pending = false;
             long long local_id = 0;
             if (voice) {
                 const long long before = StoreWatermark(store);
@@ -793,7 +794,7 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
         } else if (!texts[i].blank) {
             SendResult sent{};
             bool quoted = false;
-            if (quote_pending) {
+            if (quote_pending && !before_quote) {
                 quote_pending = false;
                 QuoteRef target;
                 if (StoreQuoteTarget(store, channel_id, quote_id, &target)) {
