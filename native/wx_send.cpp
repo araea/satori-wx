@@ -702,7 +702,7 @@ SendResult SendText(const char *talker, const char *content, const char *mention
     return result;
 }
 
-SendResult SendImage(const char *talker, const char *self_id, const char *path) {
+SendResult SendImage(const char *talker, const char *self_id, const char *path, const QuoteRef *quote) {
     SendResult result{};
     result.local_id = -1;
     result.net_id = -1;
@@ -726,6 +726,7 @@ SendResult SendImage(const char *talker, const char *self_id, const char *path) 
     jclass n0 = nullptr, service_interface = nullptr, params_class = nullptr, context_class = nullptr,
            callback_class = nullptr, prepare_class = nullptr;
     jobject service = nullptr, callback = nullptr, context = nullptr, params = nullptr, flow = nullptr;
+    jobject quote_ext = nullptr;
     jstring jpath = nullptr, jself = nullptr, jtalker = nullptr, jsource = nullptr;
     jmethodID lookup = nullptr, params_ctor = nullptr, context_ctor = nullptr, callback_ctor = nullptr,
               prepare = nullptr;
@@ -795,8 +796,57 @@ SendResult SendImage(const char *talker, const char *self_id, const char *path) 
             } else {
                 env->SetIntField(context, context_kind, 4);
                 env->SetObjectField(context, context_callback, callback);
-                params =
-                    env->NewObject(params_class, params_ctor, jpath, static_cast<jint>(0), jself, jtalker, context);
+                if (quote) {
+                    // The image pipeline reads the quote from its context (8.0.60+). The model is
+                    // WeChat's own <extcommoninfo>: the quoted message's server id and creation time.
+                    jclass ext_class = LoadClass(env, g_loader, g_loader_load, "ga5.d");
+                    jclass ref_class = LoadClass(env, g_loader, g_loader_load, "ga5.k");
+                    jmethodID ext_ctor = Method(env, ext_class, "<init>", "()V");
+                    jmethodID set_ref = Method(env, ext_class, "r", "(Lga5/k;)V");
+                    jmethodID set_expire = Method(env, ext_class, "q", "(J)V");
+                    jmethodID ref_ctor = Method(env, ref_class, "<init>", "()V");
+                    jmethodID set_svr = Method(env, ref_class, "r", "(J)V");
+                    jmethodID set_created = Method(env, ref_class, "n", "(J)V");
+                    jfieldID context_quote = Field(env, context_class, "t", "Lga5/d;");
+                    jobject ref = nullptr;
+                    if (ext_class && ref_class && ext_ctor && set_ref && set_expire && ref_ctor && set_svr &&
+                        set_created && context_quote) {
+                        ref = env->NewObject(ref_class, ref_ctor);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            ref = nullptr;
+                        }
+                    }
+                    if (ref) {
+                        env->CallVoidMethod(ref, set_svr, static_cast<jlong>(quote->svr_id));
+                        env->CallVoidMethod(ref, set_created, static_cast<jlong>(quote->created_s));
+                        quote_ext = env->NewObject(ext_class, ext_ctor);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            quote_ext = nullptr;
+                        }
+                    }
+                    if (quote_ext && !env->ExceptionCheck()) {
+                        env->CallVoidMethod(quote_ext, set_ref, ref);
+                        env->CallVoidMethod(quote_ext, set_expire, static_cast<jlong>(time(nullptr)) + 14 * 24 * 3600);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            env->DeleteLocalRef(quote_ext);
+                            quote_ext = nullptr;
+                        } else {
+                            env->SetObjectField(context, context_quote, quote_ext);
+                        }
+                    }
+                    if (ref) env->DeleteLocalRef(ref);
+                    if (ext_class) env->DeleteLocalRef(ext_class);
+                    if (ref_class) env->DeleteLocalRef(ref_class);
+                    if (!quote_ext)
+                        Detail(result.detail, sizeof(result.detail),
+                               "quoted image replies are not in this WeChat build");
+                }
+                if (!result.detail[0])
+                    params =
+                        env->NewObject(params_class, params_ctor, jpath, static_cast<jint>(0), jself, jtalker, context);
                 if (env->ExceptionCheck()) {
                     env->ExceptionClear();
                     params = nullptr;
@@ -818,7 +868,7 @@ SendResult SendImage(const char *talker, const char *self_id, const char *path) 
     }
     jobject locals[] = {n0,      service_interface, params_class, context_class, callback_class, prepare_class,
                         service, callback,          context,      params,        flow,           jpath,
-                        jself,   jtalker,           jsource};
+                        jself,   jtalker,           jsource,      quote_ext};
     for (jobject local : locals)
         if (local) env->DeleteLocalRef(local);
     pthread_mutex_lock(&g_mu);

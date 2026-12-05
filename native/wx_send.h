@@ -34,15 +34,18 @@ SendResult SendText(const char *talker, const char *content, const char *mention
 // service, whose rj() launches the whole prepare -> upload -> insert -> send coroutine and
 // returns only a progress flow. That call is asynchronous, so `ok` means "handed to WeChat", not
 // "a message exists": callers confirm with the database (StoreFindSentImage) before claiming
-// anything. `self_id` is this account's wxid (the pipeline needs the sender).
-SendResult SendImage(const char *talker, const char *self_id, const char *path);
+// anything. `self_id` is this account's wxid (the pipeline needs the sender). `quote` (optional) is
+// carried inside the picture's own XML as <extcommoninfo><refermsg>, the way WeChat 8.0.60+ sends a
+// quoted-image reply; the sender refuses with a detail when this build lacks those classes.
+SendResult SendImage(const char *talker, const char *self_id, const char *path, const QuoteRef *quote = nullptr);
 // Sends a local file as a WeChat file message (the grey "file" bubble, type-6 appmsg) through the
 // same code the chat UI reaches: WeChat's own AppMsgLogic inserts the row, tracks the attachment
 // and starts its own upload. The row exists when this returns; the upload finishes on its own
 // afterwards (poll the row's status: 1 sending, 2 sent, 5 failed). `title` is the file name the
 // recipient sees. The file is hard-linked (or copied) into WeChat's attachment directory first, so
-// the caller may delete its own copy as soon as this returns.
-SendResult SendFile(const char *talker, const char *path, const char *title);
+// the caller may delete its own copy as soon as this returns. `quote` is attached to the appmsg as its
+// own <refermsg> (the same field a text reply uses), so the card shows the quoted line above it.
+SendResult SendFile(const char *talker, const char *path, const char *title, const QuoteRef *quote = nullptr);
 // Sends a local video (H.264/AAC MP4) as a WeChat video message: the playable bubble, not a file.
 // It hands the file to WeChat's video-send feature service (the one behind "send video" in the
 // chat UI), which extracts the poster, compresses when WeChat thinks it should, uploads and sends.
@@ -50,8 +53,10 @@ SendResult SendFile(const char *talker, const char *path, const char *title);
 // a moment later. `thumb_path` is an optional JPEG poster; null or empty lets WeChat pick a frame.
 // `duration_s` is the play length in whole seconds (what the bubble shows); 0 when unknown.
 // The video is hard-linked (or copied) to a staging name first, so it survives the caller's own
-// temporary expiring while WeChat is still compressing and uploading it.
-SendResult SendVideo(const char *talker, const char *path, const char *thumb_path, int duration_s);
+// temporary expiring while WeChat is still compressing and uploading it. `quote` turns it into a quoted
+// video reply (the video task's own <extcommoninfo><refermsg>).
+SendResult SendVideo(const char *talker, const char *path, const char *thumb_path, int duration_s,
+                     const QuoteRef *quote = nullptr);
 // Sends `text` as a reply to `quote`: WeChat's "引用" message (appmsg type 57 with a <refermsg>),
 // built the way the chat UI's own quote-reply is, through AppMsgLogic. The recipient sees the
 // quoted line above the text. `mention_ids` (comma-separated wxids, may be null) makes the "@name"
@@ -63,13 +68,16 @@ SendResult SendQuote(const char *talker, const char *text, const QuoteRef &quote
 // <recordinfo> XML the card carries (ForwardBuild), `title` and `desc` its headline and preview. WeChat's
 // AppMsgLogic inserts the row and sends it, as it does for a file; nothing is uploaded, the records travel
 // inside the message. The row exists when this returns (`local_id`); poll its status like a file's.
-SendResult SendForward(const char *talker, const char *title, const char *desc, const char *record_info);
+// `quote` is carried the same way as a file's reply.
+SendResult SendForward(const char *talker, const char *title, const char *desc, const char *record_info,
+                       const QuoteRef *quote = nullptr);
 // Sends a SILK voice file (WeChat's own voice format: "\x02#!SILK_V3" followed by length-prefixed 20 ms
 // packets) as a voice message, through the code the recorder's "stop" and the forward-voice action
 // share: WeChat's VoiceLogic registers the voice file, inserts the message row and hands it to its own
 // uploader. `duration_ms` is the length shown on the bubble. The row exists when this returns; the
-// upload finishes on its own (poll the row's status).
-SendResult SendVoice(const char *talker, const char *silk_path, int duration_ms);
+// upload finishes on its own (poll the row's status). `quote` is attached through the message row's
+// quoted-message fields, which is how WeChat keeps a voice reply's reference.
+SendResult SendVoice(const char *talker, const char *silk_path, int duration_ms, const QuoteRef *quote = nullptr);
 // Recalls one of our own messages by its local id (the id message.create returned, decimal
 // string). Uses WeChat's own NetSceneRevokeMsg scene. Refused for
 // messages the account did not send.

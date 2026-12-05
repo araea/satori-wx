@@ -126,6 +126,141 @@ void FindAppMsg(JNIEnv *env, Locals &locals, AppMsgRefs *r) {
     }
 }
 
+// ---- quoted media -------------------------------------------------------------------------------
+// WeChat 8.0.60+ attaches a quote reply to a picture/video through the message's own
+// <extcommoninfo><refermsg> (only the quoted message's server id and time travel there; the client
+// finds the rest itself). A file or a chat-record card is an appmsg, so it reuses the appmsg's
+// <refermsg> field (the one a text reply uses). These classes are the 8.0.80 ones; a build without
+// them gets an explicit failure instead of a silently unquoted message.
+constexpr char kExtCommonInfoCls[] = "ga5.d";
+constexpr char kExtQuoteRefCls[] = "ga5.k";
+constexpr int64_t kMediaQuoteLifeS = 14 * 24 * 3600;
+
+jobject BuildMsgQuoteItem(JNIEnv *env, Locals &locals, const WxNames &n, const QuoteRef &quote, const char *mention_ids,
+                          char *detail, size_t size) {
+    jclass item_class = locals.keep(LoadClass(n.value[kQuoteItemCls]));
+    char item_desc[200];
+    WxClassDesc(n.value[kQuoteItemCls], item_desc, sizeof(item_desc));
+    jmethodID ctor = Method(env, item_class, "<init>", "()V");
+    jfieldID type = Field(env, item_class, n.value[kQuoteItemTypeName], "I");
+    jfieldID svr = Field(env, item_class, n.value[kQuoteItemSvrName], "J");
+    jfieldID from = Field(env, item_class, n.value[kQuoteItemFromName], "Ljava/lang/String;");
+    jfieldID chat = Field(env, item_class, n.value[kQuoteItemChatName], "Ljava/lang/String;");
+    jfieldID display = Field(env, item_class, n.value[kQuoteItemDisplayName], "Ljava/lang/String;");
+    jfieldID source = Field(env, item_class, n.value[kQuoteItemSourceName], "Ljava/lang/String;");
+    jfieldID content = Field(env, item_class, n.value[kQuoteItemContentName], "Ljava/lang/String;");
+    jfieldID merged = Field(env, item_class, n.value[kQuoteItemMergedName], "Ljava/lang/String;");
+    jfieldID strid = Field(env, item_class, n.value[kQuoteItemStridName], "Ljava/lang/String;");
+    jfieldID created = Field(env, item_class, n.value[kQuoteItemCreatedName], "J");
+    if (!item_class || !ctor || !type || !svr || !from || !chat || !display || !source || !content || !merged ||
+        !strid || !created) {
+        Detail(detail, size, "quote reply classes are not in this WeChat build");
+        return nullptr;
+    }
+    jobject item = locals.keep(env->NewObject(item_class, ctor));
+    char source_xml[2400] = {};
+    if (mention_ids && *mention_ids)
+        snprintf(source_xml, sizeof(source_xml), "<msgsource><atuserlist><![CDATA[%s]]></atuserlist></msgsource>",
+                 mention_ids);
+    jstring jtalker = locals.keep(env->NewStringUTF(quote.talker));
+    jstring jsender = locals.keep(env->NewStringUTF(quote.sender));
+    jstring jname = locals.keep(env->NewStringUTF(quote.display[0] ? quote.display : quote.sender));
+    jstring jtext = locals.keep(env->NewStringUTF(quote.text));
+    jstring jsource = locals.keep(env->NewStringUTF(source_xml));
+    jstring jempty = locals.keep(env->NewStringUTF(""));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        item = nullptr;
+    }
+    if (!item || !jtalker || !jsender || !jname || !jtext || !jsource || !jempty) {
+        Detail(detail, size, "quote reply objects could not be built");
+        return nullptr;
+    }
+    env->SetIntField(item, type, 1);
+    env->SetLongField(item, svr, static_cast<jlong>(quote.svr_id));
+    env->SetObjectField(item, from, jtalker);
+    env->SetObjectField(item, chat, jsender);
+    env->SetObjectField(item, display, jname);
+    env->SetObjectField(item, source, jempty);
+    env->SetObjectField(item, content, jtext);
+    env->SetObjectField(item, merged, jsource);
+    env->SetObjectField(item, strid, jempty);
+    env->SetLongField(item, created, static_cast<jlong>(quote.created_s));
+    return item;
+}
+
+// The <extcommoninfo> a picture or video reply carries. `ga5.d` is WeChat's own model for it;
+// `ga5.k` inside is the quoted message's server id and creation time.
+jobject BuildExtCommonInfo(JNIEnv *env, Locals &locals, const QuoteRef &quote, char *detail, size_t size) {
+    jclass ext_class = locals.keep(LoadClass(kExtCommonInfoCls));
+    jclass ref_class = locals.keep(LoadClass(kExtQuoteRefCls));
+    jmethodID ext_ctor = Method(env, ext_class, "<init>", "()V");
+    jmethodID set_ref = Method(env, ext_class, "r", "(Lga5/k;)V");
+    jmethodID set_expire = Method(env, ext_class, "q", "(J)V");
+    jmethodID ref_ctor = Method(env, ref_class, "<init>", "()V");
+    jmethodID set_svr = Method(env, ref_class, "r", "(J)V");
+    jmethodID set_created = Method(env, ref_class, "n", "(J)V");
+    if (!ext_class || !ref_class || !ext_ctor || !set_ref || !set_expire || !ref_ctor || !set_svr || !set_created) {
+        Detail(detail, size, "quoted media metadata is not in this WeChat build");
+        return nullptr;
+    }
+    jobject ref = locals.keep(env->NewObject(ref_class, ref_ctor));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        ref = nullptr;
+    }
+    if (!ref) {
+        Detail(detail, size, "quoted media reference could not be built");
+        return nullptr;
+    }
+    env->CallVoidMethod(ref, set_svr, static_cast<jlong>(quote.svr_id));
+    env->CallVoidMethod(ref, set_created, static_cast<jlong>(quote.created_s));
+    jobject ext = locals.keep(env->NewObject(ext_class, ext_ctor));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        ext = nullptr;
+    }
+    if (!ext) {
+        Detail(detail, size, "quoted media metadata could not be built");
+        return nullptr;
+    }
+    const jlong expire = static_cast<jlong>(time(nullptr)) + kMediaQuoteLifeS;
+    env->CallVoidMethod(ext, set_ref, ref);
+    env->CallVoidMethod(ext, set_expire, expire);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        Detail(detail, size, "WeChat rejected the quoted media metadata");
+        return nullptr;
+    }
+    return ext;
+}
+
+// Puts the quote on an appmsg (file / chat-record card) before it is handed to AppMsgLogic.
+bool AttachAppMsgQuote(JNIEnv *env, Locals &locals, const AppMsgRefs &app, jobject content, const QuoteRef *quote,
+                       char *detail, size_t size) {
+    if (!quote) return true;
+    if (!app.names || !app.content || !content) {
+        Detail(detail, size, "quote reply classes are not in this WeChat build");
+        return false;
+    }
+    jobject item = BuildMsgQuoteItem(env, locals, *app.names, *quote, nullptr, detail, size);
+    if (!item) return false;
+    char item_desc[200];
+    WxClassDesc(app.names->value[kQuoteItemCls], item_desc, sizeof(item_desc));
+    jfieldID field = Field(env, app.content, app.names->value[kContentQuoteName], item_desc);
+    if (!field) {
+        Detail(detail, size, "the appmsg quote field is not in this WeChat build");
+        return false;
+    }
+    env->SetObjectField(content, field, item);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        Detail(detail, size, "WeChat rejected the appmsg quote");
+        return false;
+    }
+    return true;
+}
+
 // XML text/attribute escaping for the appmsg content.
 void AppendEscaped(char *out, size_t capacity, size_t *used, const char *text) {
     for (; *text; ++text) {
@@ -261,7 +396,7 @@ void NewVideoName(const char *talker, char *out, size_t size) {
 }
 } // namespace
 
-SendResult SendFile(const char *talker, const char *path, const char *title) {
+SendResult SendFile(const char *talker, const char *path, const char *title, const QuoteRef *quote) {
     SendResult result{};
     result.local_id = -1;
     result.net_id = -1;
@@ -378,6 +513,10 @@ SendResult SendFile(const char *talker, const char *path, const char *title) {
         Detail(result.detail, sizeof(result.detail), "WeChat could not parse the file message");
         return result;
     }
+    if (!AttachAppMsgQuote(env, locals, app, content, quote, result.detail, sizeof(result.detail))) {
+        unlink(attach_path);
+        return result;
+    }
 
     jstring jtalker = locals.keep(env->NewStringUTF(talker));
     jstring jempty = locals.keep(env->NewStringUTF(""));
@@ -417,7 +556,8 @@ SendResult SendFile(const char *talker, const char *path, const char *title) {
     return result;
 }
 
-SendResult SendVideo(const char *talker, const char *path, const char *thumb_path, int duration_s) {
+SendResult SendVideo(const char *talker, const char *path, const char *thumb_path, int duration_s,
+                     const QuoteRef *quote) {
     SendResult result{};
     result.local_id = -1;
     result.net_id = -1;
@@ -513,6 +653,59 @@ SendResult SendVideo(const char *talker, const char *path, const char *thumb_pat
     if (!element) {
         unlink(staged);
         Detail(result.detail, sizeof(result.detail), "video task construction failed");
+        return result;
+    }
+    if (quote) {
+        // WeChat's gallery video path wraps the element in a video task; the task owns the
+        // <extcommoninfo> quote that the receiving client reads. The same feature service (looked up
+        // by its other interface) is what the app's gallery calls.
+        jobject ext = BuildExtCommonInfo(env, locals, *quote, result.detail, sizeof(result.detail));
+        jclass quote_interface = locals.keep(LoadClass("gj0.a2"));
+        jclass task_class = locals.keep(LoadClass("fj0.n3"));
+        jmethodID task_ctor = Method(env, task_class, "<init>", "(Ljava/lang/String;Lfj0/a3;ZLfj0/o3;)V");
+        jfieldID task_info = Field(env, task_class, "h", "Lna5/e;");
+        if (!ext || !quote_interface || !task_class || !task_ctor || !task_info) {
+            if (!result.detail[0])
+                Detail(result.detail, sizeof(result.detail), "quoted video replies are not in this WeChat build");
+            unlink(staged);
+            return result;
+        }
+        jobject task = locals.keep(
+            env->NewObject(task_class, task_ctor, jname, element, JNI_FALSE, static_cast<jobject>(nullptr)));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            task = nullptr;
+        }
+        jobject info = task ? locals.keep(env->GetObjectField(task, task_info)) : nullptr;
+        jclass info_class = info ? locals.keep(env->GetObjectClass(info)) : nullptr;
+        jmethodID set_quote = info_class ? Method(env, info_class, "q", "(Lga5/d;)V") : nullptr;
+        jobject quote_service = locals.keep(env->CallStaticObjectMethod(n0, lookup, quote_interface));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            quote_service = nullptr;
+        }
+        jclass quote_service_class = quote_service ? locals.keep(env->GetObjectClass(quote_service)) : nullptr;
+        jmethodID quote_send =
+            quote_service_class ? Method(env, quote_service_class, "Oj", "(Lfj0/n3;)Lhr3/f0;") : nullptr;
+        if (!task || !info || !set_quote || !quote_service || !quote_send) {
+            Detail(result.detail, sizeof(result.detail), "quoted video reply classes are not in this WeChat build");
+            unlink(staged);
+            return result;
+        }
+        env->CallVoidMethod(info, set_quote, ext);
+        jobject flow = env->CallObjectMethod(quote_service, quote_send, task);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            flow = nullptr;
+            Detail(result.detail, sizeof(result.detail), "WeChat's quoted video send threw");
+        }
+        if (!flow) {
+            if (!result.detail[0]) Detail(result.detail, sizeof(result.detail), "WeChat declined the quoted video");
+            unlink(staged);
+            return result;
+        }
+        result.ok = true;
+        __android_log_print(ANDROID_LOG_INFO, "SatoriWx", "quoted video handed to WeChat for %s", talker);
         return result;
     }
     const jboolean started = env->CallBooleanMethod(service, send, element, jtalker);
@@ -693,7 +886,8 @@ SendResult SendQuote(const char *talker, const char *text, const QuoteRef &quote
     return result;
 }
 
-SendResult SendForward(const char *talker, const char *title, const char *desc, const char *record_info) {
+SendResult SendForward(const char *talker, const char *title, const char *desc, const char *record_info,
+                       const QuoteRef *quote) {
     SendResult result{};
     result.local_id = -1;
     result.net_id = -1;
@@ -763,6 +957,7 @@ SendResult SendForward(const char *talker, const char *title, const char *desc, 
         Detail(result.detail, sizeof(result.detail), "WeChat could not parse the chat record");
         return result;
     }
+    if (!AttachAppMsgQuote(env, locals, app, content, quote, result.detail, sizeof(result.detail))) return result;
 
     jstring jtalker = locals.keep(env->NewStringUTF(talker));
     jstring jempty = locals.keep(env->NewStringUTF(""));
@@ -810,7 +1005,7 @@ void AbandonVoice(JNIEnv *env, jclass logic, jstring name) {
 }
 } // namespace
 
-SendResult SendVoice(const char *talker, const char *silk_path, int duration_ms) {
+SendResult SendVoice(const char *talker, const char *silk_path, int duration_ms, const QuoteRef *quote) {
     SendResult result{};
     result.local_id = -1;
     result.net_id = -1;
@@ -896,6 +1091,38 @@ SendResult SendVoice(const char *talker, const char *silk_path, int duration_ms)
     }
     jobject kind = locals.keep(env->GetStaticObjectField(kind_class, legacy));
 
+    // A quoted voice reply is recorded through the message row's quoted-message fields. The app's
+    // recorder passes the MsgInfo of the message being replied to; we build the same three fields.
+    jobject quote_msg = nullptr;
+    if (quote) {
+        jmethodID msg_ctor = Method(env, message_class, "<init>", "()V");
+        jfieldID msg_id = Field(env, message_class, "field_msgId", "J");
+        jfieldID msg_svr = Field(env, message_class, "field_msgSvrId", "J");
+        jfieldID msg_talker = Field(env, message_class, "field_talker", "Ljava/lang/String;");
+        if (!message_class || !msg_ctor || !msg_id || !msg_svr || !msg_talker) {
+            Detail(result.detail, sizeof(result.detail), "quoted voice messages are not in this WeChat build");
+            return result;
+        }
+        jstring jquote_talker = locals.keep(env->NewStringUTF(quote->talker));
+        quote_msg = locals.keep(env->NewObject(message_class, msg_ctor));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            quote_msg = nullptr;
+        }
+        if (!quote_msg || !jquote_talker) {
+            Detail(result.detail, sizeof(result.detail), "quoted voice metadata could not be built");
+            return result;
+        }
+        env->SetLongField(quote_msg, msg_id, static_cast<jlong>(quote->local_id));
+        env->SetLongField(quote_msg, msg_svr, static_cast<jlong>(quote->svr_id));
+        env->SetObjectField(quote_msg, msg_talker, jquote_talker);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            Detail(result.detail, sizeof(result.detail), "WeChat rejected the quoted voice metadata");
+            return result;
+        }
+    }
+
     // 1) WeChat registers a new voice file for this conversation and hands back its name.
     jstring jtalker = locals.keep(env->NewStringUTF(talker));
     jstring jprefix =
@@ -933,7 +1160,7 @@ SendResult SendVoice(const char *talker, const char *silk_path, int duration_ms)
     // 3) The recorder's "stop": builds the message row and lets WeChat's uploader take it.
     const jboolean ok =
         env->CallStaticBooleanMethod(logic, finish, name, static_cast<jint>(duration_ms), static_cast<jint>(0),
-                                     static_cast<jobject>(nullptr), static_cast<jstring>(nullptr));
+                                     static_cast<jobject>(quote_msg), static_cast<jstring>(nullptr));
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         Detail(result.detail, sizeof(result.detail), "WeChat's voice send threw");

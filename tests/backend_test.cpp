@@ -29,6 +29,7 @@ struct SentCall {
     char title[300];
     char poster[1200];
     int duration;
+    bool quoted;
 };
 SentCall g_calls[16];
 int g_call_count = 0;
@@ -43,6 +44,7 @@ struct ForwardCall {
     char title[200];
     char desc[400];
     char *record;
+    bool quoted;
 };
 ForwardCall g_forward;
 int g_forward_count = 0;
@@ -71,10 +73,11 @@ VoicePrep VoicePrepare(const char *in_path, char *out_path, size_t capacity, uns
     *duration_ms = ::g_voice_ms;
     return VoicePrep::Ready;
 }
-SendResult SendVoice(const char *talker, const char *path, int duration_ms) {
+SendResult SendVoice(const char *talker, const char *path, int duration_ms, const QuoteRef *quote) {
     SentCall &call = ::g_calls[::g_call_count++ % 16];
     call = {};
     call.kind = 'a';
+    call.quoted = quote != nullptr;
     snprintf(call.talker, sizeof(call.talker), "%s", talker);
     snprintf(call.path, sizeof(call.path), "%s", path);
     call.duration = duration_ms;
@@ -139,10 +142,11 @@ void KeepaliveWakelockEnd() {}
 
 // The media senders are stubbed too (the real ones need WeChat's JVM): they record what the backend
 // decided to send, which is exactly what the routing tests are about.
-SendResult SendFile(const char *talker, const char *path, const char *title) {
+SendResult SendFile(const char *talker, const char *path, const char *title, const QuoteRef *quote) {
     SentCall &call = ::g_calls[::g_call_count++ % 16];
     call = {};
     call.kind = 'f';
+    call.quoted = quote != nullptr;
     snprintf(call.talker, sizeof(call.talker), "%s", talker);
     snprintf(call.path, sizeof(call.path), "%s", path);
     snprintf(call.title, sizeof(call.title), "%s", title);
@@ -161,9 +165,11 @@ SendResult SendQuote(const char *, const char *text, const QuoteRef &quote, cons
     result.local_id = -1; // like WeChat's own pipeline: the row is found in the store afterwards
     return result;
 }
-SendResult SendForward(const char *talker, const char *title, const char *desc, const char *record_info) {
+SendResult SendForward(const char *talker, const char *title, const char *desc, const char *record_info,
+                       const QuoteRef *quote) {
     free(::g_forward.record);
     ::g_forward = {};
+    ::g_forward.quoted = quote != nullptr;
     snprintf(::g_forward.talker, sizeof(::g_forward.talker), "%s", talker);
     snprintf(::g_forward.title, sizeof(::g_forward.title), "%s", title);
     snprintf(::g_forward.desc, sizeof(::g_forward.desc), "%s", desc);
@@ -179,10 +185,11 @@ bool StoreFindSentRecord(Store *, const char *, long long, long long *id) {
     *id = ++::g_next_row;
     return true;
 }
-SendResult SendVideo(const char *talker, const char *path, const char *poster, int duration_s) {
+SendResult SendVideo(const char *talker, const char *path, const char *poster, int duration_s, const QuoteRef *quote) {
     SentCall &call = ::g_calls[::g_call_count++ % 16];
     call = {};
     call.kind = 'v';
+    call.quoted = quote != nullptr;
     snprintf(call.talker, sizeof(call.talker), "%s", talker);
     snprintf(call.path, sizeof(call.path), "%s", path);
     snprintf(call.poster, sizeof(call.poster), "%s", poster ? poster : "");
@@ -391,7 +398,7 @@ int main() {
         g_reply_count = 0;
         Outcome with_picture = Create(quoted_media);
         Check(with_picture.status == 502 && !strcmp(Code(with_picture), "send_failed") && g_reply_count == 0,
-              "a quote next to a picture leaves the picture alone (no reply is sent)");
+              "a quote next to a picture goes through the picture sender (no JVM here, so it fails)");
         cJSON_Delete(with_picture.body);
     }
 
@@ -530,6 +537,15 @@ int main() {
         Check(strstr(message_content(named, 0), "title=\"季度 报告.pdf\"") != nullptr, "the reply carries the title");
         cJSON_Delete(named.body);
         g_call_count = 0;
+        snprintf(content, sizeof(content),
+                 "<quote id=\"123\"/><file src=\"internal:wechat/self_wxid/_tmp/%s\" title=\"a.pdf\"/>", pdf_name);
+        Outcome quoted_file = Create(content);
+        Check(quoted_file.status == 200 && g_calls[0].kind == 'f' && g_calls[0].quoted,
+              "a file carries its quote into the appmsg sender");
+        Check(strstr(message_content(quoted_file, 0), "<quote id=\"123\"/>") == message_content(quoted_file, 0),
+              "the file reply echoes the quote");
+        cJSON_Delete(quoted_file.body);
+        g_call_count = 0;
         snprintf(content, sizeof(content), "<file src=\"internal:wechat/self_wxid/_tmp/%s\"/>", pdf_name);
         Outcome untitled = Create(content);
         Check(untitled.status == 200 && !strcmp(g_calls[0].title, "报告.pdf"),
@@ -640,6 +656,12 @@ int main() {
             cJSON_Delete(card.body);
             card = CreateIn("123@chatroom", "<message forward><message><author name=\"A\"/>x</message></message>");
             Check(card.status == 200 && !strcmp(g_forward.title, "群聊的聊天记录"), "a group gets the group headline");
+            cJSON_Delete(card.body);
+            g_forward_count = 0;
+            card = CreateIn("123@chatroom", "<quote id=\"123\"/><message forward><message>x</message></message>");
+            Check(card.status == 200 && g_forward.quoted, "a quote before a card belongs to the card");
+            Check(strstr(message_content(card, 0), "<quote id=\"123\"/>") == message_content(card, 0),
+                  "the card reply echoes the quote");
             cJSON_Delete(card.body);
 
             // Text around a forward is sent separately, in order; the forward sits between.

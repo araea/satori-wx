@@ -428,6 +428,25 @@ void EscapeAttribute(const char *text, char *out, size_t capacity) {
     out[used] = 0;
 }
 
+// Puts the <quote> element in front of a sent message's content, the way message.create received it.
+// Media replies are recorded in WeChat without the element (the quote is in the message metadata), so
+// the answer reconstructs it for the client.
+void PrependQuote(cJSON *message, const char *quote_id) {
+    if (!message || !quote_id || !*quote_id) return;
+    cJSON *content = cJSON_GetObjectItemCaseSensitive(message, "content");
+    if (!cJSON_IsString(content) || !content->valuestring) return;
+    if (!strncmp(content->valuestring, "<quote", 6)) return;
+    char escaped[80];
+    EscapeAttribute(quote_id, escaped, sizeof(escaped));
+    const size_t size = strlen(content->valuestring) + strlen(escaped) + 64;
+    char *combined = static_cast<char *>(malloc(size));
+    if (!combined) return;
+    snprintf(combined, size, "<quote id=\"%s\"/>%s", escaped, content->valuestring);
+    cJSON *replacement = cJSON_CreateString(combined);
+    free(combined);
+    if (replacement) cJSON_ReplaceItemInObjectCaseSensitive(message, "content", replacement);
+}
+
 // A Message for something we just sent whose `content` is already Satori markup (unlike SentMessage,
 // which escapes plain text).
 cJSON *SentEnvelope(Store *store, const char *channel_id, const char *id, const char *content) {
@@ -554,6 +573,16 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
         if (FirstTag(content, "quote", &quote_tag)) TagAttribute(content, quote_tag, "id", quote_id, sizeof(quote_id));
     }
     bool quote_pending = quote_id[0] != 0;
+    QuoteRef quote_target{};
+    // The first element that becomes a message carries the quote (text, picture, voice, video, file
+    // or card); everything after it is a separate message without one.
+    auto take_quote = [&]() -> const QuoteRef * {
+        if (!quote_pending) return nullptr;
+        quote_pending = false;
+        if (!StoreQuoteTarget(store, channel_id, quote_id, &quote_target)) return nullptr;
+        QuoteDisplayName(store, channel_id, quote_target);
+        return &quote_target;
+    };
     // Rows this request makes are ours, not the owner's typing: the event poller asks the store.
     struct SendWindow {
         Store *store;
@@ -686,10 +715,13 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
     size_t sent_count = already_sent;
     for (size_t i = 0; i < segment_count; ++i) {
         cJSON *message = nullptr;
+        bool quoted = false;
         const Segment &segment = segments[i];
         if (segment.route == Route::Image) {
+            const QuoteRef *target = take_quote();
+            quoted = target != nullptr;
             const long long before = StoreWatermark(store);
-            SendResult sent = SendImage(channel_id, StoreSelfId(store), segment.path);
+            SendResult sent = SendImage(channel_id, StoreSelfId(store), segment.path, target);
             if (!sent.ok) {
                 cJSON_Delete(list);
                 free(texts);
@@ -723,10 +755,12 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
             const bool video = segment.route == Route::Video;
             const bool voice = segment.route == Route::Voice;
             const char *what = video ? "video" : voice ? "voice message" : "file";
+            const QuoteRef *target = take_quote();
+            quoted = target != nullptr;
             long long local_id = 0;
             if (voice) {
                 const long long before = StoreWatermark(store);
-                SendResult sent = SendVoice(channel_id, segment.path, static_cast<int>(segment.duration_ms));
+                SendResult sent = SendVoice(channel_id, segment.path, static_cast<int>(segment.duration_ms), target);
                 if (!sent.ok) {
                     cJSON_Delete(list);
                     free(texts);
@@ -747,7 +781,7 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
                 }
             } else if (video) {
                 const long long before = StoreWatermark(store);
-                SendResult sent = SendVideo(channel_id, segment.path, segment.poster, segment.duration_s);
+                SendResult sent = SendVideo(channel_id, segment.path, segment.poster, segment.duration_s, target);
                 if (!sent.ok) {
                     cJSON_Delete(list);
                     free(texts);
@@ -767,7 +801,7 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
                                         sent_count);
                 }
             } else {
-                SendResult sent = SendFile(channel_id, segment.path, segment.title);
+                SendResult sent = SendFile(channel_id, segment.path, segment.title, target);
                 if (!sent.ok) {
                     cJSON_Delete(list);
                     free(texts);
@@ -789,36 +823,36 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
             message = SentMediaMessage(store, channel_id, local_id, segment);
         } else if (!texts[i].blank) {
             SendResult sent{};
-            bool quoted = false;
-            if (quote_pending) {
-                quote_pending = false;
-                QuoteRef target;
-                if (StoreQuoteTarget(store, channel_id, quote_id, &target)) {
-                    QuoteDisplayName(store, channel_id, target);
-                    const long long before = StoreWatermark(store);
-                    sent = SendQuote(channel_id, texts[i].plain, target, texts[i].ids);
-                    quoted = sent.ok;
-                    if (quoted && sent.local_id <= 0) {
-                        // WeChat's send pipeline takes the reply and inserts its row a moment later.
-                        long long local_id = 0;
-                        bool found = false;
-                        for (int waited = 0; waited < kRowWaitMs && !found; waited += 50) {
-                            found = StoreFindSentQuote(store, channel_id, before, &local_id);
-                            if (!found) Pause(50);
-                        }
-                        if (!found) {
-                            cJSON_Delete(list);
-                            free(texts);
-                            return FailureAfter(
-                                "send_unconfirmed",
-                                "WeChat did not record the reply within 6 seconds; it may still be sent", false,
-                                sent_count);
-                        }
-                        sent.local_id = local_id;
-                    }
+            const QuoteRef *target = take_quote();
+            quoted = target != nullptr;
+            if (target) {
+                const long long before = StoreWatermark(store);
+                sent = SendQuote(channel_id, texts[i].plain, *target, texts[i].ids);
+                if (!sent.ok) {
+                    cJSON_Delete(list);
+                    free(texts);
+                    return FailureAfter("send_failed", sent.detail, sent.rejected, sent_count);
                 }
+                if (sent.local_id <= 0) {
+                    // WeChat's send pipeline takes the reply and inserts its row a moment later.
+                    long long local_id = 0;
+                    bool found = false;
+                    for (int waited = 0; waited < kRowWaitMs && !found; waited += 50) {
+                        found = StoreFindSentQuote(store, channel_id, before, &local_id);
+                        if (!found) Pause(50);
+                    }
+                    if (!found) {
+                        cJSON_Delete(list);
+                        free(texts);
+                        return FailureAfter("send_unconfirmed",
+                                            "WeChat did not record the reply within 6 seconds; it may still be sent",
+                                            false, sent_count);
+                    }
+                    sent.local_id = local_id;
+                }
+            } else {
+                sent = SendText(channel_id, texts[i].plain, texts[i].ids);
             }
-            if (!quoted) sent = SendText(channel_id, texts[i].plain, texts[i].ids);
             if (!sent.ok) {
                 cJSON_Delete(list);
                 free(texts);
@@ -826,16 +860,6 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
             }
             StoreNoteSent(store, sent.local_id);
             message = SentMessage(store, channel_id, texts[i].plain, sent.local_id);
-            if (message && quoted) {
-                // The reply's content is the quote element followed by its text, as Satori writes it.
-                cJSON *field = cJSON_GetObjectItemCaseSensitive(message, "content");
-                char escaped_id[80];
-                EscapeAttribute(quote_id, escaped_id, sizeof(escaped_id));
-                char combined[kOutgoingMax + 200];
-                snprintf(combined, sizeof(combined), "<quote id=\"%s\"/>%s", escaped_id,
-                         cJSON_IsString(field) ? field->valuestring : "");
-                cJSON_ReplaceItemInObjectCaseSensitive(message, "content", cJSON_CreateString(combined));
-            }
         } else {
             continue;
         }
@@ -844,6 +868,7 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
             free(texts);
             return {500, nullptr};
         }
+        if (quoted) PrependQuote(message, quote_id);
         cJSON_AddItemToArray(list, message);
         ++sent_count;
     }
@@ -887,7 +912,38 @@ void ResolveAuthor(Store *store, const char *channel_id, ForwardEntry &entry) {
 struct PreparedForward {
     ForwardCard card;
     char *reply; // the Message.content to answer with
+    QuoteRef quote;
+    bool has_quote;
+    char quote_id[40];
 };
+
+// A <quote> at the top of the request is a part of its own until a media element or a forward
+// container starts; when only whitespace follows it, it belongs to that next part. This is how a
+// '<quote/><message forward>…</message>' request keeps its quote on the card.
+bool QuoteBeforePart(const char *content, size_t part_begin, char *id, size_t size) {
+    const char *cursor = content;
+    size_t best_begin = 0, best_end = 0;
+    bool found = false;
+    for (;;) {
+        ImageSpan tag;
+        if (!FirstTag(cursor, "quote", &tag)) break;
+        const size_t base = static_cast<size_t>(cursor - content);
+        const size_t begin = base + tag.begin;
+        const size_t end = base + tag.end;
+        if (begin >= part_begin) break;
+        best_begin = begin;
+        best_end = end;
+        found = true;
+        cursor = content + end;
+    }
+    if (!found) return false;
+    for (size_t i = best_end; i < part_begin; ++i) {
+        const char c = content[i];
+        if (c != ' ' && c != '\n' && c != '\r' && c != '\t') return false;
+    }
+    const ImageSpan tag{best_begin, best_end};
+    return TagAttribute(content, tag, "id", id, size);
+}
 
 // Reads the container [part) of `content`, resolves its lines against the store and builds the card.
 // Success is {200, null}; anything else is the response to give.
@@ -949,6 +1005,25 @@ Response PrepareForward(const Request &request, Store *store, const char *conten
         out->card.record = nullptr;
         return {500, nullptr};
     }
+    // A quote inside this forward part makes the card itself a quoted reply.
+    out->has_quote = false;
+    out->quote_id[0] = 0;
+    const size_t length = part.end - part.begin;
+    char *slice = static_cast<char *>(malloc(length + 1));
+    if (slice) {
+        memcpy(slice, content + part.begin, length);
+        slice[length] = 0;
+        ImageSpan quote_tag;
+        char id[40] = {};
+        if (FirstTag(slice, "quote", &quote_tag)) TagAttribute(slice, quote_tag, "id", id, sizeof(id));
+        free(slice);
+        if (!*id) QuoteBeforePart(content, part.begin, id, sizeof(id));
+        if (*id && StoreQuoteTarget(store, channel_id, id, &out->quote)) {
+            QuoteDisplayName(store, channel_id, out->quote);
+            out->has_quote = true;
+            snprintf(out->quote_id, sizeof(out->quote_id), "%s", id);
+        }
+    }
     return {200, nullptr};
 }
 
@@ -957,7 +1032,8 @@ Response SendPreparedForward(const Request &request, Store *store, const Prepare
                              size_t already_sent) {
     const char *channel_id = Text(request, "channel_id");
     const long long before = StoreWatermark(store);
-    SendResult sent = SendForward(channel_id, forward.card.title, forward.card.desc, forward.card.record);
+    SendResult sent = SendForward(channel_id, forward.card.title, forward.card.desc, forward.card.record,
+                                  forward.has_quote ? &forward.quote : nullptr);
     if (!sent.ok) return FailureAfter("send_failed", sent.detail, sent.rejected, already_sent);
     long long local_id = sent.local_id;
     // WeChat's newer pipeline inserts the row a moment after it takes the message and does not say which.
@@ -975,6 +1051,7 @@ Response SendPreparedForward(const Request &request, Store *store, const Prepare
     char id[32];
     snprintf(id, sizeof(id), "%lld", local_id);
     cJSON *message = SentEnvelope(store, channel_id, id, forward.reply);
+    if (message && forward.has_quote) PrependQuote(message, forward.quote_id);
     return message ? Response{200, message} : Response{500, nullptr};
 }
 
