@@ -364,6 +364,15 @@ bool Cursor(const char *next, long long *cursor) {
 } // namespace
 
 cJSON *StoreUserGet(Store *store, const char *user_id) { return OneContact(store, user_id, 1); }
+bool StoreAvatar(Store *store, const char *user_id, char *out, size_t capacity) {
+    if (!out || capacity == 0) return false;
+    out[0] = 0;
+    if (!store || !store->db || !SafeSql(user_id)) return false;
+    pthread_mutex_lock(&store->mutex);
+    const bool found = AvatarLocked(store, user_id, out, capacity);
+    pthread_mutex_unlock(&store->mutex);
+    return found;
+}
 cJSON *StoreGuildGet(Store *store, const char *guild_id) { return OneContact(store, guild_id, 0); }
 
 cJSON *StoreChannelGet(Store *store, const char *channel_id) {

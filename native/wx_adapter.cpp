@@ -39,10 +39,16 @@ bool PublishLogin(Adapter *adapter, const char *type, const Account &account, in
 }
 } // namespace
 
-bool AdapterRefresh(Adapter *adapter) {
+bool AdapterRefresh(Adapter *adapter, const char *avatar) {
     if (!adapter) return false;
     Account next;
     if (!ReadAccount(adapter->data_dir, &next)) return false;
+    // The caller (module.cpp) has the message store and can supply the cached head-image
+    // URL; the adapter itself stays free of store dependencies so the identity source
+    // remains testable on its own.
+    if (next.exists && avatar && *avatar) {
+        snprintf(next.avatar, sizeof(next.avatar), "%s", avatar);
+    }
     if (next.exists) {
         if (!adapter->published) {
             const int sn = adapter->next_sn;

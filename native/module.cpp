@@ -1,6 +1,7 @@
 #include "zygisk.hpp"
 #include "server.h"
 #include "protocol.h"
+#include "wx_account.h"
 #include "wx_adapter.h"
 #include "wx_backend.h"
 #include "wx_capabilities.h"
@@ -8,6 +9,7 @@
 #include "wx_keepalive.h"
 #include "wx_key.h"
 #include "wx_live.h"
+#include "wx_store.h"
 #include "wx_media.h"
 #include "wx_pat.h"
 #include "media.h"
@@ -231,7 +233,16 @@ void *WatchAccount(void *) {
                 satori::AdapterReset(adapter); // publish login-added into the new, empty hub
                 last_epoch = epoch;
             }
-            if (!satori::AdapterRefresh(adapter))
+            // The login snapshot in WeChat's preferences has no avatar. The store already
+            // caches contact head-images, so hand the adapter that URL when it is available;
+            // a login-updated event follows if it only becomes known after the first scan.
+            char avatar[512] = {};
+            satori::Account identity;
+            if (satori::ReadAccount(g_data_dir, &identity) && identity.exists) {
+                satori::Store *store = satori::LiveStore();
+                if (store) satori::StoreAvatar(store, identity.wxid, avatar, sizeof(avatar));
+            }
+            if (!satori::AdapterRefresh(adapter, avatar))
                 __android_log_print(ANDROID_LOG_WARN, "SatoriWx", "account prefs unavailable; keeping last snapshot");
         }
         const timespec delay{kAccountIntervalMs / 1000, static_cast<long>(kAccountIntervalMs % 1000) * 1000000};

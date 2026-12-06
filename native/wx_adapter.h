@@ -11,5 +11,8 @@ void DestroyAdapter(Adapter *adapter);
 void AdapterReset(Adapter *adapter);
 // Performs one read-only scan and publishes at most one login event.
 // False means the scan could not be read (state is kept) or publication failed (retried next scan).
-bool AdapterRefresh(Adapter *adapter);
+// `avatar` is the cached public head-image URL for the account, when the caller has it.
+// Empty/null keeps the snapshot without an avatar; when it appears later (the store opens
+// after the first scan) the next call publishes login-updated with it.
+bool AdapterRefresh(Adapter *adapter, const char *avatar = nullptr);
 } // namespace satori

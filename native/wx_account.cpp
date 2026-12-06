@@ -428,7 +428,7 @@ bool ReadAccount(const char *data_dir, Account *account) {
 bool SameIdentity(const Account &a, const Account &b) { return !strcmp(a.wxid, b.wxid) && !strcmp(a.uin, b.uin); }
 bool SameLogin(const Account &a, const Account &b) {
     return SameIdentity(a, b) && a.online == b.online && !strcmp(a.alias, b.alias) && !strcmp(a.nickname, b.nickname) &&
-           !strcmp(a.mobile, b.mobile);
+           !strcmp(a.mobile, b.mobile) && !strcmp(a.avatar, b.avatar);
 }
 
 char *AccountEvent(const char *type, const Account &account, int sn) {
@@ -469,6 +469,9 @@ char *AccountEvent(const char *type, const Account &account, int sn) {
         cJSON_AddStringToObject(user, "id", account.wxid);
         if (account.nickname[0]) cJSON_AddStringToObject(user, "nick", account.nickname);
         if (account.alias[0]) cJSON_AddStringToObject(user, "name", account.alias);
+        // A public CDN URL the client already cached; consumers may show it directly. It can
+        // arrive one refresh later, once the message store has opened.
+        if (account.avatar[0]) cJSON_AddStringToObject(user, "avatar", account.avatar);
     }
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);

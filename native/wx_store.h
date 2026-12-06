@@ -57,6 +57,9 @@ bool StoreMediaFile(Store *store, const char *kind, long long msg_id, char *path
                     char *content_type, size_t type_capacity);
 // Contacts from rcontact. Satori User / Friend / Guild / Channel shapes. Caller frees.
 cJSON *StoreUserGet(Store *store, const char *user_id);
+// The cached public head-image URL for a contact ("" when unknown). Read-only and best-effort:
+// a missing img_flag table or a malformed row is never an error.
+bool StoreAvatar(Store *store, const char *user_id, char *out, size_t capacity);
 cJSON *StoreFriendList(Store *store, const char *next, int limit);
 cJSON *StoreGuildList(Store *store, const char *next, int limit);
 cJSON *StoreGuildGet(Store *store, const char *guild_id);

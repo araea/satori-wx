@@ -2,7 +2,7 @@
    颜色由各自 index.html 里的 :root 提供，这里不出现任何色值。 */
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html { -webkit-text-size-adjust: 100%; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body {
   margin: 0;
   background: var(--surface);
@@ -11,6 +11,10 @@ body {
   letter-spacing: .01em;
 }
 button, input { font: inherit; color: inherit; }
+/* 手机浏览器聚焦小于 16px 的输入框会自动放大整页；钉住 16px，自动缩放不再发生。 */
+@media (max-width: 599.98px) {
+  input { font-size: max(16px, 1em); }
+}
 svg.icon { width: 24px; height: 24px; flex: none; fill: currentColor; }
 
 /* ---- 页面骨架 ---- */

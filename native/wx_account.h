@@ -16,6 +16,7 @@ struct Account {
     char alias[128] = {};
     char nickname[256] = {};
     char mobile[32] = {};
+    char avatar[512] = {}; // cached public head-image URL; may arrive later with the store
 };
 
 // Reads <data_dir>/shared_prefs/{com.tencent.mm_preferences,auth_info_key_prefs}.xml.
