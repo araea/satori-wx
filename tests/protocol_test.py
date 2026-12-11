@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -367,17 +368,35 @@ class ProtocolTests(unittest.TestCase):
         self.wait_sequence(self.base + 1)
         self.assertEqual(self.http('meta')[1]['logins'], [])
         self.assertEqual(self.http('login.get')[0], 403)
+    def test_slow_create_does_not_block_the_loop(self):
+        # The fixture backend sleeps for channel "slow". A metadata request issued while it is
+        # still inside message.create must be answered immediately: the deferred worker owns the
+        # WeChat call, not the poll loop.
+        result = {}
+        def create():
+            result['response'] = self.http('message.create', {'channel_id': 'slow', 'content': 'x'})
+        worker = threading.Thread(target=create)
+        worker.start()
+        time.sleep(0.05)
+        started = time.monotonic()
+        self.assertEqual(self.http('meta')[0], 200)
+        elapsed = time.monotonic() - started
+        worker.join()
+        self.assertEqual(result['response'][0], 200)
+        self.assertLess(elapsed, 0.2, f'meta was blocked for {elapsed:.3f}s by message.create')
     def test_replay_floor(self):
-        for i in range(80): self.publish(self.event(str(i)))
-        self.wait_sequence(self.base + 80)
+        capacity = self.http('internal/status')[1]['replay_capacity']
+        total = capacity + 20
+        for i in range(total): self.publish(self.event(str(i)))
+        self.wait_sequence(self.base + total)
         with Wire() as w:  # too old for the replay window: READY, then live only, no partial history
             w.upgrade(); op, body = w.identify(sn=self.base)
             self.assertEqual(json.loads(body)['op'], 4)
             self.publish(self.event('live'))
             self.assertEqual(json.loads(w.receive()[1])['body']['message']['content'], 'live')
         with Wire() as w:
-            w.upgrade(); w.identify(sn=self.base + 79)
-            self.assertEqual(json.loads(w.receive()[1])['body']['message']['content'], '79')
+            w.upgrade(); w.identify(sn=self.base + total - 1)
+            self.assertEqual(json.loads(w.receive()[1])['body']['message']['content'], str(total - 1))
     def test_replay_larger_than_send_buffer(self):
         for i in range(20): self.publish(self.event(str(i) + ':' + '文' * 600))
         self.wait_sequence(self.base + 20)

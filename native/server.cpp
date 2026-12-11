@@ -20,6 +20,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,7 +49,7 @@ constexpr size_t kOutputMax = 4u << 20;
 // Stop replaying history into a connection while this much is still waiting to be written.
 constexpr size_t kOutputSoft = 256u << 10;
 constexpr size_t kChunk = 64u << 10;
-constexpr int kClients = 8;
+constexpr int kClients = 32;
 constexpr int64_t kRequestMs = 10000, kHeartbeatMs = 30000, kStreamMs = 20000;
 // Registered by the module; null in tests and standalone tools.
 StatusProvider g_status_provider = nullptr;
@@ -59,7 +60,11 @@ MediaResolver g_media_resolver = nullptr;
 // resident for the life of WeChat, and none of them could hold a real upload or a real image.
 struct Client {
     int fd;
+    int slot;
     bool ws, identified, closing, fragmented, continued;
+    // Set while a deferred RPC owns this response: the event loop must not parse another HTTP
+    // request on this connection, and a completion is accepted only for this exact job.
+    uint64_t async_id;
     int64_t deadline;
     uint64_t cursor, replay_until;
     size_t used, pending, sent, fragments;
@@ -80,6 +85,154 @@ void UploadFree(UploadJob *job) {
     if (!job) return;
     UploadEnd(job->stream);
     free(job);
+}
+
+// ---- deferred RPCs -------------------------------------------------------------------------
+// A message.create can spend up to 12 seconds inside WeChat waiting for a picture/video row.
+// Running it on the poll thread froze every WebSocket event and every status/health request for
+// that long (measured: 1.08 s for a 5 KiB video). The event loop now owns only parsing, sockets
+// and the hub; one serial worker performs the WeChat call and posts the serialized response back
+// through an eventfd. Serial is deliberate: WeChat's send pipeline is not re-entrant across
+// arbitrary callers, and one-at-a-time preserves the order a client submitted.
+constexpr int kRpcJobs = 16;
+constexpr int kRpcDone = 32;
+constexpr int64_t kDeferredMs = 60000;
+struct RpcJob {
+    uint64_t id;
+    int slot;
+    const Backend *backend;
+    const Method *method;
+    cJSON *body;
+    char platform[64];
+    char user[160];
+};
+struct RpcDone {
+    uint64_t id;
+    int slot;
+    int status;
+    char *body;
+};
+pthread_mutex_t g_rpc_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_rpc_cond = PTHREAD_COND_INITIALIZER;
+RpcJob g_rpc_jobs[kRpcJobs];
+int g_rpc_head = 0, g_rpc_count = 0;
+RpcDone g_rpc_done[kRpcDone];
+int g_rpc_done_head = 0, g_rpc_done_count = 0;
+uint64_t g_rpc_next = 1;
+int g_rpc_fd = -1;
+bool g_rpc_started = false, g_rpc_stopping = false;
+
+void RpcWorker();
+bool RpcPoolStart() {
+    if (g_rpc_started) return true;
+    g_rpc_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (g_rpc_fd < 0) return false;
+    pthread_t thread;
+    if (pthread_create(
+            &thread, nullptr,
+            [](void *) -> void * {
+                RpcWorker();
+                return nullptr;
+            },
+            nullptr)) {
+        close(g_rpc_fd);
+        g_rpc_fd = -1;
+        return false;
+    }
+    pthread_detach(thread);
+    g_rpc_started = true;
+    return true;
+}
+void RpcWake() {
+    if (g_rpc_fd < 0) return;
+    const uint64_t one = 1;
+    while (write(g_rpc_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+}
+void RpcWorker() {
+    StealthNameCurrentThread();
+    for (;;) {
+        pthread_mutex_lock(&g_rpc_mu);
+        while (!g_rpc_count && !g_rpc_stopping) pthread_cond_wait(&g_rpc_cond, &g_rpc_mu);
+        if (!g_rpc_count && g_rpc_stopping) {
+            pthread_mutex_unlock(&g_rpc_mu);
+            return;
+        }
+        RpcJob job = g_rpc_jobs[g_rpc_head];
+        g_rpc_head = (g_rpc_head + 1) % kRpcJobs;
+        --g_rpc_count;
+        pthread_mutex_unlock(&g_rpc_mu);
+
+        const Request request{job.method, job.platform, job.user, job.body, "", nullptr, 0, nullptr};
+        Response response = job.backend->call(job.backend->context, request);
+        int status = response.status >= 200 && response.status <= 599 ? response.status : 500;
+        char *body = response.body ? cJSON_PrintUnformatted(response.body) : nullptr;
+        cJSON_Delete(response.body);
+        cJSON_Delete(job.body);
+        if (!body) body = strdup("{}");
+        if (!body) status = 500;
+
+        pthread_mutex_lock(&g_rpc_mu);
+        if (g_rpc_done_count == kRpcDone) {
+            // No loop is draining (server stopped). Drop this response; the socket is gone too.
+            free(body);
+        } else {
+            RpcDone &done = g_rpc_done[(g_rpc_done_head + g_rpc_done_count) % kRpcDone];
+            done.id = job.id;
+            done.slot = job.slot;
+            done.status = status;
+            done.body = body;
+            ++g_rpc_done_count;
+            RpcWake();
+        }
+        pthread_mutex_unlock(&g_rpc_mu);
+    }
+}
+bool RpcSubmit(const Client &c, const Backend *backend, const Method *method, cJSON *body, const char *platform,
+               const char *user, uint64_t *id) {
+    pthread_mutex_lock(&g_rpc_mu);
+    const bool started = g_rpc_started || RpcPoolStart();
+    if (!started || g_rpc_count == kRpcJobs) {
+        pthread_mutex_unlock(&g_rpc_mu);
+        return false;
+    }
+    RpcJob &job = g_rpc_jobs[(g_rpc_head + g_rpc_count) % kRpcJobs];
+    job = RpcJob{};
+    job.id = g_rpc_next++;
+    job.slot = c.slot;
+    job.backend = backend;
+    job.method = method;
+    job.body = body;
+    snprintf(job.platform, sizeof(job.platform), "%s", platform ? platform : "");
+    snprintf(job.user, sizeof(job.user), "%s", user ? user : "");
+    ++g_rpc_count;
+    *id = job.id;
+    pthread_cond_signal(&g_rpc_cond);
+    pthread_mutex_unlock(&g_rpc_mu);
+    return true;
+}
+void RpcDrain(int fd) {
+    if (fd < 0) return;
+    uint64_t value;
+    while (read(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+}
+void RpcDiscard() {
+    pthread_mutex_lock(&g_rpc_mu);
+    while (g_rpc_done_count) {
+        free(g_rpc_done[g_rpc_done_head].body);
+        g_rpc_done_head = (g_rpc_done_head + 1) % kRpcDone;
+        --g_rpc_done_count;
+    }
+    pthread_mutex_unlock(&g_rpc_mu);
+}
+void RpcCancelQueued() {
+    pthread_mutex_lock(&g_rpc_mu);
+    while (g_rpc_count) {
+        cJSON_Delete(g_rpc_jobs[g_rpc_head].body);
+        g_rpc_jobs[g_rpc_head].body = nullptr;
+        g_rpc_head = (g_rpc_head + 1) % kRpcJobs;
+        --g_rpc_count;
+    }
+    pthread_mutex_unlock(&g_rpc_mu);
 }
 int64_t Now() {
     timespec ts{};
@@ -120,6 +273,8 @@ void Drop(Client &c) {
     free(c.output);
     free(c.message);
     c.fd = -1;
+    c.slot = -1;
+    c.async_id = 0;
     c.file_fd = -1;
     c.file_left = 0;
     c.input = c.output = c.message = nullptr;
@@ -166,6 +321,34 @@ void Reply(Client &c, int code, const char *reason, const char *body, const char
                               code, reason, strlen(body), allowed);
     if (Queue(c, header, size)) Queue(c, body, strlen(body));
     c.closing = true;
+}
+// Delivers deferred results. Runs on the poll thread, so a completion is only applied to the
+// exact connection and job that asked for it; a client that timed out or disconnected leaves
+// its result to be freed here.
+void RpcCompletions(Client *clients) {
+    for (;;) {
+        RpcDone done{};
+        pthread_mutex_lock(&g_rpc_mu);
+        if (!g_rpc_done_count) {
+            pthread_mutex_unlock(&g_rpc_mu);
+            break;
+        }
+        done = g_rpc_done[g_rpc_done_head];
+        g_rpc_done_head = (g_rpc_done_head + 1) % kRpcDone;
+        --g_rpc_done_count;
+        pthread_mutex_unlock(&g_rpc_mu);
+        Client *c = done.slot >= 0 && done.slot < kClients ? &clients[done.slot] : nullptr;
+        if (c && c->fd >= 0 && c->async_id == done.id && !c->closing) {
+            c->async_id = 0;
+            const int code = done.status >= 200 && done.status <= 599 ? done.status : 500;
+            const char *reason = code < 300    ? "OK"
+                                 : code == 404 ? "Not Found"
+                                 : code == 501 ? "Not Implemented"
+                                               : "Request Failed";
+            Reply(*c, code, reason, done.body ? done.body : "{}");
+        }
+        free(done.body);
+    }
 }
 void Frame(Client &c, unsigned opcode, const void *payload, size_t size) {
     unsigned char header[10] = {static_cast<unsigned char>(0x80 | opcode), static_cast<unsigned char>(size)};
@@ -1041,7 +1224,8 @@ void ServeWebHook(Exchange &x, bool create) {
 }
 // A Satori method: needs the login the request names, online and serving it.
 void ServeMethod(Exchange &x, const Method &rpc, const Multipart *uploads, const char *type, const char *data,
-                 size_t size) {
+                 size_t size, bool *deferred) {
+    *deferred = false;
     const cJSON *login = ResolveLogin(x.c, x.hub, x.head);
     if (!login) return;
     if (!strcmp(rpc.name, "login.get")) {
@@ -1070,6 +1254,20 @@ void ServeMethod(Exchange &x, const Method &rpc, const Multipart *uploads, const
         Reply(x.c, 501, "Not Implemented", ERROR_BODY("backend_not_implemented", "backend not implemented"));
         return;
     }
+    // message.create is the one method that can wait seconds inside WeChat (picture/video row
+    // confirmation, upload settlement). Keep it off the poll loop. Ownership of the parsed body
+    // moves into the job; Rpc() then skips its cJSON_Delete.
+    if (!strcmp(rpc.name, "message.create")) {
+        uint64_t id = 0;
+        if (!RpcSubmit(x.c, x.backend, &rpc, const_cast<cJSON *>(x.body), platform, user, &id)) {
+            Reply(x.c, 503, "Service Unavailable", ERROR_BODY("outbound_queue_full", "outbound queue full"));
+            return;
+        }
+        x.c.async_id = id;
+        x.c.deadline = Now() + kDeferredMs;
+        *deferred = true;
+        return;
+    }
     const Request request{&rpc, platform, user, x.body, type, data, size, nullptr};
     Response response = x.backend->call(x.backend->context, request);
     const int code = response.status >= 200 && response.status <= 599 ? response.status : 500;
@@ -1095,6 +1293,7 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
     const bool pat = !strcmp(path, "/v1/internal/pat");
     const bool stealth = !strcmp(path, "/v1/internal/stealth");
     const Method *rpc = !strncmp(path, "/v1/", 4) ? FindMethod(path + 4) : nullptr;
+    if (!rpc && !strncmp(path, "/v1/", 4)) rpc = FindInternalMethod(path + 4);
     if (!rpc && !strcmp(path + 4, kAtAllQuota.name)) rpc = &kAtAllQuota;
     if (!meta && !status && !capabilities && !webhook_create && !webhook_delete && !wakelock && !pat && !stealth &&
         !rpc) {
@@ -1131,7 +1330,12 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
             Bad(c);
             return;
         }
+        // The parsed tree owns its strings; the request bytes are no longer needed. Clearing
+        // them also keeps an authenticated multi-megabyte message.create body from tripping the
+        // generic "input buffer full" check after it has been handed to the deferred worker.
+        c.used = 0;
     }
+    bool deferred = false;
     Exchange x{c, hub, backend, hooks, head, body};
     if (meta)
         ReplyJson(c, Meta(hub));
@@ -1150,8 +1354,8 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
     } else if (webhook_create || webhook_delete)
         ServeWebHook(x, webhook_create);
     else
-        ServeMethod(x, *rpc, &uploads, type, data, body_size);
-    cJSON_Delete(body);
+        ServeMethod(x, *rpc, &uploads, type, data, body_size, &deferred);
+    if (!deferred) cJSON_Delete(body);
 }
 // One step of a client's HTTP exchange: finish a streamed upload, or parse what has arrived and
 // answer, upgrade or start streaming. Returns without doing anything until the whole request is here.
@@ -1314,13 +1518,19 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
         close(listener);
         return;
     }
+    RpcDiscard();
     for (int i = 0; i < kClients; ++i) {
         clients[i].fd = -1;
+        clients[i].slot = i;
         clients[i].file_fd = -1;
     }
     SetServerReady(true);
     NotifyStateChanged();
     for (;;) {
+        // Results of deferred RPCs are delivered before anything else, so a 12-second WeChat
+        // send can never delay a WebSocket event or another client's request.
+        RpcDrain(g_rpc_fd);
+        RpcCompletions(clients);
         // Drain a bounded native producer queue before polling clients.
         DrainWake(bus);
         bool meta = false;
@@ -1348,9 +1558,10 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
             }
             free(signal);
         }
-        pollfd fds[kClients + 3]{};
+        pollfd fds[kClients + 4]{};
         fds[kClients + 1] = {BusFd(bus), POLLIN, 0};
         fds[kClients + 2] = {g_stop_read, POLLIN, 0};
+        fds[kClients + 3] = {g_rpc_fd, POLLIN, 0};
         fds[0] = {listener, POLLIN, 0};
         int timeout = -1;
         for (int i = 0; i < kClients; ++i) {
@@ -1365,7 +1576,7 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
                 if (!CanDeliver(hub, c.cursor, c.replay_until))
                     Close(c, 4009);
                 else
-                    for (unsigned budget = 0; budget < kHistory; ++budget) {
+                    for (unsigned budget = 0; budget < kReplayBurst; ++budget) {
                         uint64_t next = c.cursor;
                         const char *event = NextEvent(hub, &next, c.replay_until);
                         if (!event) {
@@ -1388,16 +1599,21 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
                 if (c.used && c.used < before) wait = 0;
                 if (timeout < 0 || wait < timeout) timeout = wait;
             }
-            fds[i + 1] = {
-                c.fd, static_cast<short>((c.closing ? 0 : POLLIN) | (c.pending > c.sent || c.file_left ? POLLOUT : 0)),
-                0};
+            fds[i + 1] = {c.fd,
+                          static_cast<short>(((c.closing || c.async_id) ? 0 : POLLIN) |
+                                             (c.pending > c.sent || c.file_left ? POLLOUT : 0)),
+                          0};
         }
-        const int ready = poll(fds, kClients + 3, timeout);
+        const int ready = poll(fds, kClients + 4, timeout);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (fds[kClients + 2].revents & POLLIN) break;
+        if (fds[kClients + 3].revents & POLLIN) {
+            RpcDrain(g_rpc_fd);
+            RpcCompletions(clients);
+        }
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
         if (fds[0].revents & POLLIN) {
             // Accept a bounded number so a connection flood cannot starve existing clients.
@@ -1415,6 +1631,8 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
                     continue;
                 }
                 memset(slot, 0, sizeof(*slot));
+                slot->slot = static_cast<int>(slot - clients);
+                slot->async_id = 0;
                 slot->input = static_cast<char *>(malloc(kInput + 1));
                 if (!slot->input) {
                     close(fd);
@@ -1434,7 +1652,7 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
                 Drop(c);
                 continue;
             }
-            if (!c.closing && (events & POLLIN)) {
+            if (!c.closing && !c.async_id && (events & POLLIN)) {
                 const ssize_t n = recv(c.fd, c.input + c.used, c.input_capacity - 1 - c.used, 0);
                 if (n > 0) {
                     c.used += n;
@@ -1478,6 +1696,8 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
         }
     }
     for (int i = 0; i < kClients; ++i) Drop(clients[i]);
+    RpcCancelQueued();
+    RpcDiscard();
     free(clients);
     DestroyHub(hub);
     DestroyWebHooks(hooks);

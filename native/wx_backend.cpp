@@ -51,6 +51,18 @@ int Limit(const Request &request, int fallback) {
     return cJSON_IsNumber(value) ? static_cast<int>(value->valuedouble) : fallback;
 }
 
+long long Number(const Request &request, const char *key, long long fallback = 0) {
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(request.params, key);
+    return cJSON_IsNumber(value) ? static_cast<long long>(value->valuedouble) : fallback;
+}
+
+int Bounded(const Request &request, const char *key, int fallback, int maximum) {
+    long long value = Number(request, key, fallback);
+    if (value < 0) value = 0;
+    if (value > maximum) value = maximum;
+    return static_cast<int>(value);
+}
+
 Response Read(cJSON *object) {
     if (!object) return {404, nullptr};
     return {200, object};
@@ -1094,6 +1106,36 @@ Response Call(void *, const Request &request) {
     }
 
     if (!store) return {503, nullptr};
+
+    // Read-only local-data routes. They are deliberately separate from login.features: they are
+    // this adapter's own vocabulary and a client discovers them through capabilities.actions.
+    if (!strcmp(name, "internal/conversation.list")) {
+        cJSON *list = StoreConversationList(store, Text(request, "next"), Limit(request, 30));
+        return list ? Response{200, list} : Response{400, nullptr};
+    }
+    if (!strcmp(name, "internal/message.search")) {
+        cJSON *list = StoreMessageSearch(store, Text(request, "query"), Text(request, "channel_id"),
+                                         Text(request, "user_id"), Number(request, "before"), Number(request, "after"),
+                                         Text(request, "next"), Limit(request, 20));
+        return list ? Response{200, list} : Response{400, nullptr};
+    }
+    if (!strcmp(name, "internal/message.context")) {
+        cJSON *list = StoreMessageContext(store, Text(request, "channel_id"), Text(request, "message_id"),
+                                          Bounded(request, "before", 10, 40), Bounded(request, "after", 10, 40));
+        return list ? Response{200, list} : Response{404, nullptr};
+    }
+    if (!strcmp(name, "internal/contact.search")) {
+        cJSON *list = StoreContactSearch(store, Text(request, "query"), Limit(request, 30));
+        return list ? Response{200, list} : Response{400, nullptr};
+    }
+    if (!strcmp(name, "internal/guild.announcement")) {
+        cJSON *notice = StoreGuildAnnouncement(store, Text(request, "guild_id"));
+        return notice ? Response{200, notice} : Response{404, nullptr};
+    }
+    if (!strcmp(name, "internal/request.list")) {
+        cJSON *list = StoreRequestList(store, Text(request, "kind"), Limit(request, 20));
+        return list ? Response{200, list} : Response{400, nullptr};
+    }
 
     // Write actions reuse the sender's opt-in switch. Success means WeChat's own scene was
     // accepted for dispatch, not that the group server applied it.

@@ -28,7 +28,7 @@ Satori 客户端填写：
 - Events：`ws://127.0.0.1:5601/v1/events`
 - Token：配置文件里的 `token`
 
-HTTP 请求带 `Authorization: Bearer <token>`。账号类接口另带 `Satori-Platform: wechat` 与 `Satori-User-ID`。WebSocket 在 10 秒内发 `op=3` 与 `body.token` 鉴权，成功后收到 `READY`。事件有 `message-created`、`message-deleted`、`guild-member-added`、`guild-member-removed`、`guild-added`、`guild-removed`、`friend-added`、`friend-removed` 与 `login-*`。
+HTTP 请求带 `Authorization: Bearer <token>`。账号类接口另带 `Satori-Platform: wechat` 与 `Satori-User-ID`。WebSocket 在 10 秒内发 `op=3` 与 `body.token` 鉴权，成功后收到 `READY`。事件有 `message-created`、`message-deleted`、`guild-member-added`、`guild-member-removed`、`guild-added`、`guild-removed`、`friend-added`、`friend-removed`、`friend-request`、`guild-request` 与 `login-*`。`message.create` 在后台 worker 执行，事件可能先于 HTTP 回执到达。
 
 服务端只监听 `127.0.0.1`，随微信主进程退出。已登录时 `READY` 与 `/v1/meta` 携带真实 `logins`，账号快照的 `features` 只声明实现了的方法。
 
@@ -46,6 +46,12 @@ HTTP 请求带 `Authorization: Bearer <token>`。账号类接口另带 `Satori-P
 | `POST /v1/internal/wakelock` | CPU / Wi-Fi 唤醒锁：`{"on":true\|false}` 或 `{"toggle":true}` |
 | `POST /v1/internal/at_all_quota` | 本号能否在群里 @所有人，与 satori-qq 同名同形 |
 | `POST /v1/internal/capabilities` | `send` 状态、`unsupported`、`message_elements`、`limits`、`actions` |
+| `POST /v1/internal/conversation.list` | 最近会话：`id`、`type`、`name`、`unread`、`updated_at`、`digest` 等；`next` 为偏移 |
+| `POST /v1/internal/message.search` | 本地消息搜索：`query` 必填，可带 `channel_id`、`user_id`、`before`/`after`（Unix ms）、`next`、`limit` |
+| `POST /v1/internal/message.context` | 一条消息的上下文：`channel_id`、`message_id`、`before`/`after`（各 ≤40），返回 `anchor` 下标 |
+| `POST /v1/internal/contact.search` | 按 wxid / 备注 / 昵称 / 别名搜索联系人 |
+| `POST /v1/internal/guild.announcement` | 群公告：`text`、`xml`、`published_at`、`editor`、`is_new` |
+| `POST /v1/internal/request.list` | 未处理的好友/入群申请；`kind` 为 `friend` / `guild` / `all` |
 | `GET /v1/events` | WebSocket：`READY`、登录事件与 PING / PONG |
 
 已实现方法：`message.get/list/create/delete`、`user.get`、`friend.list`、`guild.get/list`、`guild.member.get/list`、`guild.role.list`、`guild.member.role.list/set/unset`、`guild.member.kick`、`channel.get/list/delete`、`user.channel.create`、`upload.create`、`login.get`。其余标准方法返回 404，已有接口的错误方法返回 405。
@@ -71,11 +77,15 @@ HTTP 请求带 `Authorization: Bearer <token>`。账号类接口另带 `Satori-P
 
 - 发送、撤回、群管理依赖微信内部接口，随客户端改版可能失效。内置 8.0.80 的符号表；其他版本仅尝试从安装包推导，不保证兼容。若发送无法解析，`send.state` 为 `incompatible`。
 - 收到的图片多半只有缩略图，原图是微信私有的 `wxgf` 容器。语音是 SILK，不转码。
-- 好友申请与入群申请事件、对应的 approve 方法没有实现。微信没有对应概念的方法列在 `capabilities.unsupported`。
+- 好友/入群申请可以读（`internal/request.list` 与对应事件），但 approve / 删除好友没有实现。微信没有对应概念的方法列在 `capabilities.unsupported`。
 - 微信被系统冻结时，回环端口能握手但不响应，客户端挂起至超时。root 侧 `wxguard` 默认负责解冻。
 - 模块在微信的 `files/.svc` 下存放运行状态、缓存和临时文件。
 - 写操作没有开关，成功只表示已交给微信派发，不代表投递成功。风控责任在调用方。
-- 并发 8 个连接，请求体与 WS 消息 16 KiB（`message.create` 16 MiB），单条事件 128 KiB。不支持 TLS 与 chunked 请求。
+- 并发 32 个连接，请求体与 WS 消息 16 KiB（`message.create` 16 MiB），单条事件 128 KiB。事件回放 4096 条或 8 MiB（先到者为准）；原生事件队列 256 条 / 4 MiB。不支持 TLS 与 chunked 请求。
+
+## 性能
+
+`message.create` 在独立 worker 上执行，慢发送不再阻塞 WebSocket、状态接口和其它客户端的请求。看 `docs/PERFORMANCE.md` 的实测数据、容量上限与复验命令。
 
 ## 链接
 

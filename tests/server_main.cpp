@@ -63,6 +63,8 @@ satori::Response Call(void *, const satori::Request &r) {
         return {200, result};
     }
     if (!strcmp(name, "message.create")) {
+        const cJSON *channel = cJSON_GetObjectItemCaseSensitive(r.params, "channel_id");
+        if (cJSON_IsString(channel) && !strcmp(channel->valuestring, "slow")) usleep(600000);
         result = cJSON_CreateArray();
         cJSON *m = cJSON_CreateObject();
         cJSON_AddStringToObject(m, "id", "fixture-message");

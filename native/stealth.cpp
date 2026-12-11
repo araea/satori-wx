@@ -394,35 +394,25 @@ int FindingsOf(cJSON *object) {
     return item && cJSON_IsNumber(item) ? item->valueint : 0;
 }
 
-} // namespace
+// The audit walks /proc/self/maps, every thread, the environment and two directories. It is a
+// diagnostic, not a control input: its answer changes only when the process gains a thread or a
+// file. Caching it removes a ~20 ms stall from every status poll (the web UI polls this route).
+pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+cJSON *g_cache = nullptr;
+long long g_cache_at = 0;
+unsigned long long g_cache_builds = 0;
+constexpr long long kCacheTtlMs = 60 * 1000;
 
-static const char *StealthThreadName() {
-    static const char *const kNames[] = {
-        "pool-4-thread-1", "pool-5-thread-2", "pool-6-thread-3",
-        "pool-7-thread-4", "pool-8-thread-5", "pool-9-thread-6",
-    };
-    static unsigned next;
-    const unsigned index = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % (sizeof(kNames) / sizeof(kNames[0]));
-    return kNames[index];
+long long MonotonicMs() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<long long>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
 }
 
-void StealthNameCurrentThread() { pthread_setname_np(pthread_self(), StealthThreadName()); }
-
-void StealthInit(const char *data_dir) {
-    if (data_dir && *data_dir && !g_data_dir[0]) {
-        snprintf(g_data_dir, sizeof(g_data_dir), "%s", data_dir);
-    }
-    ScrubEnv();
-    g_self = SelfObject{};
-    dl_iterate_phdr(FindSelf, &g_self);
-    g_seal = g_self.found ? SealSelf() : SelfSeal{};
-    g_ready = true;
-}
-
-void StealthStatus(cJSON *object) {
-    if (!object) return;
-    cJSON *stealth = cJSON_AddObjectToObject(object, "stealth");
-    if (!stealth) return;
+cJSON *BuildStealth() {
+    ++g_cache_builds;
+    cJSON *stealth = cJSON_CreateObject();
+    if (!stealth) return nullptr;
     cJSON_AddNumberToObject(stealth, "schema", 1);
     cJSON_AddBoolToObject(stealth, "initialized", g_ready);
 
@@ -456,6 +446,60 @@ void StealthStatus(cJSON *object) {
     const bool clean =
         FindingsOf(maps) == 0 && FindingsOf(threads) == 0 && FindingsOf(env) == 0 && FindingsOf(files) == 0;
     cJSON_AddBoolToObject(stealth, "clean", clean);
+    return stealth;
+}
+
+void ReplaceCache(cJSON *fresh) {
+    if (!fresh) return;
+    cJSON_Delete(g_cache);
+    g_cache = fresh;
+    g_cache_at = MonotonicMs();
+}
+} // namespace
+
+static const char *StealthThreadName() {
+    static const char *const kNames[] = {
+        "pool-4-thread-1", "pool-5-thread-2", "pool-6-thread-3",
+        "pool-7-thread-4", "pool-8-thread-5", "pool-9-thread-6",
+    };
+    static unsigned next;
+    const unsigned index = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % (sizeof(kNames) / sizeof(kNames[0]));
+    return kNames[index];
+}
+
+void StealthNameCurrentThread() { pthread_setname_np(pthread_self(), StealthThreadName()); }
+
+void StealthInit(const char *data_dir) {
+    if (data_dir && *data_dir && !g_data_dir[0]) {
+        snprintf(g_data_dir, sizeof(g_data_dir), "%s", data_dir);
+    }
+    ScrubEnv();
+    g_self = SelfObject{};
+    dl_iterate_phdr(FindSelf, &g_self);
+    g_seal = g_self.found ? SealSelf() : SelfSeal{};
+    g_ready = true;
+    // Build once on the startup thread: the first status request then never pays the audit.
+    cJSON *fresh = BuildStealth();
+    pthread_mutex_lock(&g_cache_mu);
+    ReplaceCache(fresh);
+    pthread_mutex_unlock(&g_cache_mu);
+}
+
+void StealthStatus(cJSON *object) {
+    if (!object) return;
+    cJSON *copy = nullptr;
+    const long long now = MonotonicMs();
+    pthread_mutex_lock(&g_cache_mu);
+    if (!g_cache || now - g_cache_at >= kCacheTtlMs) ReplaceCache(BuildStealth());
+    if (g_cache) copy = cJSON_Duplicate(g_cache, true);
+    const long long age = g_cache_at ? now - g_cache_at : -1;
+    const unsigned long long builds = g_cache_builds;
+    pthread_mutex_unlock(&g_cache_mu);
+    if (copy) {
+        cJSON_AddNumberToObject(copy, "cache_age_ms", static_cast<double>(age));
+        cJSON_AddNumberToObject(copy, "cache_builds", static_cast<double>(builds));
+        cJSON_AddItemToObject(object, "stealth", copy);
+    }
 }
 
 } // namespace satori

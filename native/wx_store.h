@@ -17,6 +17,10 @@ Store *CreateStoreEx(const char *library, const char *path, const void *key, int
                      const char *self_id);
 void DestroyStore(Store *store);
 bool StoreReady(Store *store);
+// Drops every read cache (contacts, avatars, group rosters). The event scanner calls this before
+// each pass so a roster/name change is reflected in the events it builds, instead of in a later
+// page view.
+void StoreInvalidateCaches(Store *store);
 const char *StoreError(Store *store);
 // The account's own wxid, used as the author of outgoing messages. Never null.
 const char *StoreSelfId(Store *store);
@@ -50,6 +54,14 @@ cJSON *StoreMessageList(Store *store, const char *channel_id, const char *next, 
                         const char *order);
 // One message by id within a channel (the local id, or WeChat's server id). Caller frees.
 cJSON *StoreMessageGet(Store *store, const char *channel_id, const char *message_id);
+// Full-text-ish search over the local message table. `query` matches content (decoded later);
+// `channel_id`, `user_id`, `before`/`after` (Unix ms) narrow it. `next` is the opaque token from
+// the previous page. Returns {data, next?} or null on a bad token/query. Caller frees.
+cJSON *StoreMessageSearch(Store *store, const char *query, const char *channel_id, const char *user_id,
+                          long long before, long long after, const char *next, int limit);
+// Messages around one message (the anchor is included). `before`/`after` are counts (0..40).
+// Returns {data, anchor, prev?, next?} or null when the anchor is unknown. Caller frees.
+cJSON *StoreMessageContext(Store *store, const char *channel_id, const char *message_id, int before, int after);
 // Resolves a message-media kind (image|voice|video|videothumb|emoji|file) of local message
 // `msg_id` to a file on disk plus a content type. Everything derived from the database is
 // validated before it becomes part of a path.
@@ -61,8 +73,13 @@ cJSON *StoreUserGet(Store *store, const char *user_id);
 // a missing img_flag table or a malformed row is never an error.
 bool StoreAvatar(Store *store, const char *user_id, char *out, size_t capacity);
 cJSON *StoreFriendList(Store *store, const char *next, int limit);
+// Contacts whose id/alias/remark/nickname contains `query`, in rowid order. Same shape as
+// friend.list. Caller frees.
+cJSON *StoreContactSearch(Store *store, const char *query, int limit);
 cJSON *StoreGuildList(Store *store, const char *next, int limit);
 cJSON *StoreGuildGet(Store *store, const char *guild_id);
+// The group notice: {guild_id, text, xml, published_at, editor, is_new}. Caller frees.
+cJSON *StoreGuildAnnouncement(Store *store, const char *guild_id);
 cJSON *StoreChannelGet(Store *store, const char *channel_id);
 cJSON *StoreChannelList(Store *store, const char *guild_id, const char *next, int limit);
 // Guild members from the `chatroom` table (memberlist + displayname + roomowner).
@@ -78,6 +95,13 @@ cJSON *StoreMemberRoleList(Store *store, const char *guild_id, const char *user_
 // shape satori-qq answers with — {allowed, remaining, group_remaining, reason}; WeChat has no daily
 // count, so both counts are null. Null when the group is unknown. Caller frees.
 cJSON *StoreAtAllQuota(Store *store, const char *guild_id);
+// Pending friend/group requests read from WeChat's fmessage tables. `kind` is friend|guild|all.
+// Returns {data:[{kind,id,user,name,content,created_at,guild?}]}. Caller frees.
+cJSON *StoreRequestList(Store *store, const char *kind, int limit);
+
+// Recent conversations, newest first: {data:[{id,type,name,unread,unread_mute,at_count,
+// updated_at,digest,digest_user,chatmode}], next?}. `next` is an offset. Caller frees.
+cJSON *StoreConversationList(Store *store, const char *next, int limit);
 
 // ---- change feeds ---------------------------------------------------------------------------
 // What the event scanner (wx_events) reads to notice things that are not new rows: recalled

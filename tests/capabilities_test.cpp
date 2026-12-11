@@ -63,7 +63,9 @@ void TestFeatures() {
     // Unsupported methods are WeChat-side impossibilities, not unimplemented features.
     size_t unsupported = 0;
     const char *const *no = satori::WeChatUnsupported(&unsupported);
-    Check(unsupported == 11, "unsupported count is 11");
+    Check(unsupported == 14, "unsupported count is 14");
+    Check(HasFeature(no, unsupported, "friend.approve"), "friend.approve declared unsupported");
+    Check(HasFeature(no, unsupported, "guild.approve"), "guild.approve declared unsupported");
     Check(HasFeature(no, unsupported, "message.update"), "message.update declared unsupported");
     Check(HasFeature(no, unsupported, "reaction.create"), "reaction.create declared unsupported");
     Check(HasFeature(no, unsupported, "guild.role.create"), "guild.role.create declared unsupported");

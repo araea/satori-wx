@@ -153,9 +153,9 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
     cJSON_AddStringToObject(object, "platform", "wechat");
     // The events this backend can raise, so a client can tell "nothing happened" from "cannot".
     static const char *const kEvents[] = {
-        "message-created",    "message-deleted",      "guild-added",   "guild-removed",
-        "guild-member-added", "guild-member-removed", "friend-added",  "friend-removed",
-        "login-added",        "login-updated",        "login-removed",
+        "message-created",      "message-deleted", "guild-added",    "guild-removed",  "guild-member-added",
+        "guild-member-removed", "friend-added",    "friend-removed", "friend-request", "guild-request",
+        "login-added",          "login-updated",   "login-removed",
     };
     cJSON *event_names = cJSON_CreateArray();
     if (event_names) {
@@ -187,7 +187,11 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
         cJSON_AddNumberToObject(limits, "upload_ttl_seconds", 300);
     }
     // The internal/* routes, named like satori-qq's `actions` so a client checks one list on both.
-    static const char *const kActions[] = {"status", "capabilities", "wakelock", "pat", "at_all_quota", "stealth"};
+    static const char *const kActions[] = {
+        "status",          "capabilities",   "wakelock",           "pat",
+        "at_all_quota",    "stealth",        "conversation.list",  "message.search",
+        "message.context", "contact.search", "guild.announcement", "request.list",
+    };
     cJSON *actions = cJSON_CreateArray();
     if (actions) {
         cJSON_AddItemToObject(object, "actions", actions);

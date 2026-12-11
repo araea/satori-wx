@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,7 @@ struct Entry {
     bool writing; // reserved by a TempWriter that has not finished yet
 };
 Entry g_entries[kMaxFiles];
+pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 char g_dir[1024];
 bool g_dir_set = false;
 
@@ -36,7 +38,7 @@ int64_t NowMs() {
 
 // True when the directory exists (creating it once if needed). Keeps the store fail-closed
 // rather than writing anywhere.
-bool EnsureDir() {
+bool EnsureDirLocked() {
     if (!g_dir_set) {
         const char *explicit_dir = getenv("SATORI_TMPDIR");
         if (explicit_dir && *explicit_dir && strlen(explicit_dir) < sizeof(g_dir)) {
@@ -150,11 +152,18 @@ bool SafeName(const char *name) {
 
 void TempStoreSetDir(const char *dir) {
     if (!dir || !*dir || strlen(dir) >= sizeof(g_dir)) return;
+    pthread_mutex_lock(&g_mu);
     strcpy(g_dir, dir);
     g_dir_set = true;
+    pthread_mutex_unlock(&g_mu);
 }
 
-bool TempStoreAvailable() { return EnsureDir(); }
+bool TempStoreAvailable() {
+    pthread_mutex_lock(&g_mu);
+    const bool ok = EnsureDirLocked();
+    pthread_mutex_unlock(&g_mu);
+    return ok;
+}
 
 struct TempWriter {
     Entry *slot;
@@ -180,7 +189,11 @@ void CleanOriginal(const char *filename, char *out, size_t capacity) {
 } // namespace
 
 TempWriter *TempStoreBegin(const char *filename, const char *content_type) {
-    if (!EnsureDir()) return nullptr;
+    pthread_mutex_lock(&g_mu);
+    if (!EnsureDirLocked()) {
+        pthread_mutex_unlock(&g_mu);
+        return nullptr;
+    }
     Purge();
     Entry *slot = nullptr;
     for (auto &entry : g_entries)
@@ -188,24 +201,39 @@ TempWriter *TempStoreBegin(const char *filename, const char *content_type) {
             slot = &entry;
             break;
         }
-    if (!slot) return nullptr; // The purge should have made room; never evict live data.
+    if (!slot) {
+        pthread_mutex_unlock(&g_mu);
+        return nullptr; // The purge should have made room; never evict live data.
+    }
     TempWriter *writer = nullptr;
     for (auto &candidate : g_writers)
         if (!candidate.slot) {
             writer = &candidate;
             break;
         }
-    if (!writer) return nullptr;
+    if (!writer) {
+        pthread_mutex_unlock(&g_mu);
+        return nullptr;
+    }
     char safe[80], random[33];
     Sanitize(filename, safe, sizeof(safe));
     RandomHex(random, 8);
     char name[128];
     snprintf(name, sizeof(name), "%s-%s", random, safe);
-    if (!SafeName(name)) return nullptr;
+    if (!SafeName(name)) {
+        pthread_mutex_unlock(&g_mu);
+        return nullptr;
+    }
     char path[1200];
-    if (snprintf(path, sizeof(path), "%s/%s", g_dir, name) >= static_cast<int>(sizeof(path))) return nullptr;
+    if (snprintf(path, sizeof(path), "%s/%s", g_dir, name) >= static_cast<int>(sizeof(path))) {
+        pthread_mutex_unlock(&g_mu);
+        return nullptr;
+    }
     const int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return nullptr;
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_mu);
+        return nullptr;
+    }
     *slot = {};
     strcpy(slot->name, name);
     strcpy(slot->path, path);
@@ -218,6 +246,7 @@ TempWriter *TempStoreBegin(const char *filename, const char *content_type) {
     writer->slot = slot;
     writer->fd = fd;
     writer->size = 0;
+    pthread_mutex_unlock(&g_mu);
     return writer;
 }
 
@@ -243,6 +272,7 @@ static void Release(TempWriter *writer) {
 
 bool TempStoreFinish(TempWriter *writer, char *out, size_t capacity) {
     if (!writer || !writer->slot || !out || !capacity) return false;
+    pthread_mutex_lock(&g_mu);
     Entry *slot = writer->slot;
     const int fd = writer->fd;
     writer->fd = -1; // closed here so a failure can report it
@@ -250,6 +280,7 @@ bool TempStoreFinish(TempWriter *writer, char *out, size_t capacity) {
         unlink(slot->path);
         *slot = {};
         Release(writer);
+        pthread_mutex_unlock(&g_mu);
         return false;
     }
     slot->size = writer->size;
@@ -257,24 +288,31 @@ bool TempStoreFinish(TempWriter *writer, char *out, size_t capacity) {
     slot->writing = false;
     snprintf(out, capacity, "%s", slot->name);
     Release(writer);
+    pthread_mutex_unlock(&g_mu);
     return true;
 }
 
 void TempStoreAbort(TempWriter *writer) {
     if (!writer || !writer->slot) return;
+    pthread_mutex_lock(&g_mu);
     unlink(writer->slot->path);
     *writer->slot = {};
     Release(writer);
+    pthread_mutex_unlock(&g_mu);
 }
 
 bool TempStoreOriginalName(const char *name, char *out, size_t capacity) {
     if (!name || !out || !capacity || !SafeName(name)) return false;
+    pthread_mutex_lock(&g_mu);
+    bool found = false;
     for (auto &entry : g_entries) {
         if (!entry.used || entry.writing || strcmp(entry.name, name)) continue;
         snprintf(out, capacity, "%s", entry.original);
-        return true;
+        found = true;
+        break;
     }
-    return false;
+    pthread_mutex_unlock(&g_mu);
+    return found;
 }
 
 bool TempStorePut(const char *filename, const char *content_type, const char *data, size_t size, char *out,
@@ -290,28 +328,41 @@ bool TempStorePut(const char *filename, const char *content_type, const char *da
 }
 
 const TempFile *TempStoreGet(const char *name) {
-    if (!name || !*name || !g_dir_set || !SafeName(name)) return nullptr;
+    if (!name || !*name || !SafeName(name)) return nullptr;
+    pthread_mutex_lock(&g_mu);
+    if (!g_dir_set) {
+        pthread_mutex_unlock(&g_mu);
+        return nullptr;
+    }
     Purge();
     const int64_t now = NowMs();
+    const TempFile *result = nullptr;
     for (auto &entry : g_entries) {
         if (!entry.used || strcmp(entry.name, name)) continue;
         if (entry.expires <= now) {
             unlink(entry.path);
             entry = {};
-            return nullptr;
+            break;
         }
         struct stat info{};
         if (stat(entry.path, &info) || !S_ISREG(info.st_mode)) {
             entry = {};
-            return nullptr;
+            break;
         }
+        // Copy into thread-local storage: the table entry can be evicted or expired by the
+        // server thread while an async message.create is still opening the path.
         static thread_local TempFile file;
-        file.path = entry.path;
-        file.content_type = entry.content_type;
+        static thread_local char path[1200], type[128];
+        snprintf(path, sizeof(path), "%s", entry.path);
+        snprintf(type, sizeof(type), "%s", entry.content_type);
+        file.path = path;
+        file.content_type = type;
         file.size = entry.size;
-        return &file;
+        result = &file;
+        break;
     }
-    return nullptr;
+    pthread_mutex_unlock(&g_mu);
+    return result;
 }
 
 bool TempStoreResolveLink(const char *url, char *out, size_t capacity) {

@@ -6,8 +6,10 @@
 namespace satori {
 namespace {
 constexpr int kRoomMax = 1024;
-constexpr int kOutbox = 128;
+constexpr int kOutbox = 1024;
+constexpr size_t kOutboxBytes = 4u << 20;
 constexpr int kRevokedSeen = 512;
+constexpr int kRequestSeen = 256;
 // WeChat only lets a message be recalled for a short while, but a recall made while the phone was
 // offline is synced later; look this far back for rewritten rows.
 constexpr long long kRevokeWindowMs = 30LL * 60 * 1000;
@@ -29,12 +31,16 @@ struct Scanner {
     bool baselined_revokes, baselined_rooms, baselined_friends;
     long long revoked_seen[kRevokedSeen];
     unsigned revoked_next;
+    bool baselined_requests;
+    char request_seen[kRequestSeen][104];
+    unsigned request_next;
     Room *rooms;
     int room_count;
     char *friends, *friends_pending;
     unsigned pass;
     char *outbox[kOutbox];
     int outbox_count;
+    size_t outbox_bytes;
     long long dropped;
 };
 
@@ -103,17 +109,20 @@ void Enqueue(Scanner *scanner, cJSON *event) {
     char *text = cJSON_PrintUnformatted(event);
     cJSON_Delete(event);
     if (!text) return;
-    if (scanner->outbox_count >= kOutbox) {
+    const size_t size = strlen(text);
+    if (scanner->outbox_count >= kOutbox || scanner->outbox_bytes + size > kOutboxBytes) {
         free(text);
         ++scanner->dropped;
         return;
     }
     scanner->outbox[scanner->outbox_count++] = text;
+    scanner->outbox_bytes += size;
 }
 
 void Flush(Scanner *scanner, bool (*emit)(void *, const char *), void *context) {
     int sent = 0;
     while (sent < scanner->outbox_count && emit(context, scanner->outbox[sent])) {
+        scanner->outbox_bytes -= strlen(scanner->outbox[sent]);
         free(scanner->outbox[sent]);
         ++sent;
     }
@@ -346,6 +355,48 @@ void ScanFriends(Scanner *scanner, long long now_ms) {
     free(scanner->friends_pending);
     scanner->friends_pending = current;
 }
+// ---- pending requests -------------------------------------------------------------------------
+bool SeenRequest(Scanner *scanner, const char *key) {
+    for (int i = 0; i < kRequestSeen; ++i)
+        if (scanner->request_seen[i][0] && !strcmp(scanner->request_seen[i], key)) return true;
+    snprintf(scanner->request_seen[scanner->request_next++ % kRequestSeen], sizeof(scanner->request_seen[0]), "%s",
+             key);
+    return false;
+}
+
+void ScanRequests(Scanner *scanner, long long now_ms) {
+    cJSON *list = StoreRequestList(scanner->store, "all", 100);
+    if (!list) return;
+    const cJSON *data = cJSON_GetObjectItemCaseSensitive(list, "data");
+    for (const cJSON *item = data ? data->child : nullptr; item; item = item->next) {
+        const cJSON *kind = cJSON_GetObjectItemCaseSensitive(item, "kind");
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(item, "id");
+        if (!cJSON_IsString(kind) || !cJSON_IsString(id)) continue;
+        char key[104];
+        snprintf(key, sizeof(key), "%s:%s", kind->valuestring, id->valuestring);
+        if (SeenRequest(scanner, key)) continue;
+        if (!scanner->baselined_requests) continue;
+        const bool guild = !strcmp(kind->valuestring, "guild");
+        cJSON *event = BaseEvent(*scanner, guild ? "guild-request" : "friend-request", now_ms);
+        if (!event) continue;
+        const cJSON *user = cJSON_GetObjectItemCaseSensitive(item, "user");
+        if (user) cJSON_AddItemToObject(event, "user", cJSON_Duplicate(user, true));
+        const cJSON *guild_obj = cJSON_GetObjectItemCaseSensitive(item, "guild");
+        if (guild_obj) cJSON_AddItemToObject(event, "guild", cJSON_Duplicate(guild_obj, true));
+        cJSON *message = cJSON_CreateObject();
+        if (message) {
+            cJSON_AddStringToObject(message, "id", id->valuestring);
+            const cJSON *content = cJSON_GetObjectItemCaseSensitive(item, "content");
+            if (cJSON_IsString(content)) cJSON_AddStringToObject(message, "content", content->valuestring);
+            const cJSON *created = cJSON_GetObjectItemCaseSensitive(item, "created_at");
+            if (cJSON_IsNumber(created)) cJSON_AddNumberToObject(message, "created_at", created->valuedouble);
+            cJSON_AddItemToObject(event, "message", message);
+        }
+        Enqueue(scanner, event);
+    }
+    cJSON_Delete(list);
+    scanner->baselined_requests = true;
+}
 } // namespace
 
 Scanner *CreateScanner(Store *store, int login_sn) {
@@ -377,10 +428,15 @@ void DestroyScanner(Scanner *scanner) {
 
 void ScannerStep(Scanner *scanner, bool (*emit)(void *, const char *), void *context, long long now_ms) {
     if (!scanner || !emit) return;
+    // The scanner is the one reader that must see the database as it is now. Drop caches
+    // populated by message pages before diffing rosters or friends, so the payload of a
+    // guild-member-added/removed event never describes the previous roster.
+    StoreInvalidateCaches(scanner->store);
     Flush(scanner, emit, context); // earlier events first, so order is never swapped by a retry
     ScanRevoked(scanner, now_ms);
     ScanRooms(scanner, now_ms);
     if (scanner->pass++ % kFriendEvery == 0) ScanFriends(scanner, now_ms);
+    ScanRequests(scanner, now_ms);
     Flush(scanner, emit, context);
 }
 

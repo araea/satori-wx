@@ -33,9 +33,9 @@ const char *const kFeatures[] = {
 // the local "mute notifications" switch, which is not a moderation action). message.delete
 // is implemented, so it is not listed here.
 const char *const kUnsupported[] = {
-    "message.update",    "channel.create",    "channel.mute",      "guild.member.mute",
-    "reaction.create",   "reaction.delete",   "reaction.clear",    "reaction.list",
-    "guild.role.create", "guild.role.update", "guild.role.delete",
+    "message.update",    "channel.create", "channel.mute",  "guild.member.mute",    "reaction.create",
+    "reaction.delete",   "reaction.clear", "reaction.list", "guild.role.create",    "guild.role.update",
+    "guild.role.delete", "friend.approve", "guild.approve", "guild.member.approve",
 };
 } // namespace
 

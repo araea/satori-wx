@@ -23,6 +23,47 @@ constexpr int kBatch = 100;
 constexpr int kListMax = 50;
 } // namespace
 
+// WeChat's own database is a second connection into a live SQLCipher file; every query costs a
+// lock, a prepared statement and (for a group message) a chatroom blob copy. A page of 50 group
+// messages used to ask for the same chatroom twice per row and the same sender contact several
+// times. These small caches keep the read path off the database for the common repeated lookups;
+// the TTL is deliberately short (seconds), so a rename or a new group member is visible without
+// needing an invalidation callback, and a cache never changes what a write does.
+struct ContactCacheEntry {
+    char id[80];
+    char alias[128];
+    char remark[160];
+    char nickname[128];
+    char avatar[384];
+    bool found;
+    long long expires;
+    ContactCacheEntry *next;
+};
+struct AvatarCacheEntry {
+    char id[80];
+    char url[384];
+    long long expires;
+    AvatarCacheEntry *next;
+};
+struct RoomCacheEntry {
+    bool used;
+    char name[80];
+    char owner[80];
+    char *memberlist;
+    char *displayname;
+    char *roomdata;
+    int roomdata_size;
+    long long expires;
+};
+constexpr int kContactBuckets = 1024;
+constexpr int kAvatarBuckets = 256;
+constexpr int kContactLimit = 4096;
+constexpr int kAvatarLimit = 1024;
+constexpr int kRoomCache = 64;
+constexpr long long kContactTtlMs = 15 * 1000;
+constexpr long long kAvatarTtlMs = 60 * 1000;
+constexpr long long kRoomTtlMs = 3 * 1000;
+
 struct Store {
     Wcdb *db;
     char self_id[80];
@@ -48,6 +89,13 @@ struct Store {
     long long sent_ids[64];
     unsigned sent_next;
     pthread_mutex_t send_mutex;
+    // Read caches; never held while the store mutex is held.
+    pthread_mutex_t cache_mutex;
+    ContactCacheEntry *contacts[kContactBuckets];
+    int contact_entries;
+    AvatarCacheEntry *avatars[kAvatarBuckets];
+    int avatar_entries;
+    RoomCacheEntry rooms[kRoomCache];
 };
 
 namespace {
@@ -64,6 +112,241 @@ long long WatermarkLocked(Store *store) {
 
 bool SafeSql(const char *text) {
     return text && *text && !strchr(text, '\'') && !strchr(text, '\\') && !strchr(text, '"');
+}
+
+// ---- read caches -----------------------------------------------------------------------------
+long long CacheNow() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<long long>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+}
+
+unsigned HashText(const char *text) {
+    unsigned hash = 2166136261u;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(text ? text : ""); *p; ++p)
+        hash = (hash ^ *p) * 16777619u;
+    return hash;
+}
+
+void CopyText(char *out, size_t capacity, const char *text) {
+    if (!out || !capacity) return;
+    if (!text) text = "";
+    const size_t size = strlen(text);
+    const size_t copied = size < capacity - 1 ? size : capacity - 1;
+    memcpy(out, text, copied);
+    out[copied] = 0;
+}
+
+struct Contact {
+    char id[80] = {};
+    char alias[128] = {};
+    char remark[160] = {};
+    char nickname[128] = {};
+    char avatar[384] = {};
+    bool found = false;
+};
+
+void CopyContact(const ContactCacheEntry &entry, Contact *out) {
+    CopyText(out->id, sizeof(out->id), entry.id);
+    CopyText(out->alias, sizeof(out->alias), entry.alias);
+    CopyText(out->remark, sizeof(out->remark), entry.remark);
+    CopyText(out->nickname, sizeof(out->nickname), entry.nickname);
+    CopyText(out->avatar, sizeof(out->avatar), entry.avatar);
+    out->found = entry.found;
+}
+
+void CacheContact(Store *store, const Contact &contact, long long ttl) {
+    if (!store || !contact.id[0]) return;
+    pthread_mutex_lock(&store->cache_mutex);
+    const unsigned bucket = HashText(contact.id) % kContactBuckets;
+    ContactCacheEntry *entry = nullptr;
+    for (ContactCacheEntry *p = store->contacts[bucket]; p; p = p->next)
+        if (!strcmp(p->id, contact.id)) {
+            entry = p;
+            break;
+        }
+    if (!entry) {
+        if (store->contact_entries >= kContactLimit) {
+            // A simple full clear keeps the hot set bounded without an LRU list that would need
+            // its own lock and allocation bookkeeping. Contacts in a page are touched together.
+            for (int i = 0; i < kContactBuckets; ++i) {
+                ContactCacheEntry *p = store->contacts[i];
+                while (p) {
+                    ContactCacheEntry *next = p->next;
+                    free(p);
+                    p = next;
+                }
+                store->contacts[i] = nullptr;
+            }
+            store->contact_entries = 0;
+        }
+        entry = static_cast<ContactCacheEntry *>(calloc(1, sizeof(ContactCacheEntry)));
+        if (!entry) {
+            pthread_mutex_unlock(&store->cache_mutex);
+            return;
+        }
+        entry->next = store->contacts[bucket];
+        store->contacts[bucket] = entry;
+        ++store->contact_entries;
+    }
+    CopyText(entry->id, sizeof(entry->id), contact.id);
+    CopyText(entry->alias, sizeof(entry->alias), contact.alias);
+    CopyText(entry->remark, sizeof(entry->remark), contact.remark);
+    CopyText(entry->nickname, sizeof(entry->nickname), contact.nickname);
+    CopyText(entry->avatar, sizeof(entry->avatar), contact.avatar);
+    entry->found = contact.found;
+    entry->expires = CacheNow() + ttl;
+    pthread_mutex_unlock(&store->cache_mutex);
+}
+
+struct ContactQueryContext {
+    Contact *out;
+};
+
+bool ContactQueryRow(Wcdb *db, void *stmt, void *context) {
+    auto *query = static_cast<ContactQueryContext *>(context);
+    Contact &contact = *query->out;
+    CopyText(contact.id, sizeof(contact.id), WcdbText(db, stmt, 0));
+    CopyText(contact.alias, sizeof(contact.alias), WcdbText(db, stmt, 1));
+    CopyText(contact.remark, sizeof(contact.remark), WcdbText(db, stmt, 2));
+    CopyText(contact.nickname, sizeof(contact.nickname), WcdbText(db, stmt, 3));
+    const char *large = WcdbText(db, stmt, 4);
+    const char *small = WcdbText(db, stmt, 5);
+    if (large && (!strncmp(large, "http://", 7) || !strncmp(large, "https://", 8)))
+        CopyText(contact.avatar, sizeof(contact.avatar), large);
+    else if (small && (!strncmp(small, "http://", 7) || !strncmp(small, "https://", 8)))
+        CopyText(contact.avatar, sizeof(contact.avatar), small);
+    contact.found = true;
+    return false;
+}
+
+// One contact, from the cache or one joined query. The join with img_flag is what keeps a page
+// of group members from issuing a second query per avatar.
+bool ContactLookup(Store *store, const char *id, Contact *out) {
+    *out = Contact{};
+    if (!store || !store->db || !id || !*id || strlen(id) >= sizeof(out->id) || !SafeSql(id)) return false;
+    const long long now = CacheNow();
+    pthread_mutex_lock(&store->cache_mutex);
+    for (ContactCacheEntry *entry = store->contacts[HashText(id) % kContactBuckets]; entry; entry = entry->next) {
+        if (strcmp(entry->id, id)) continue;
+        if (entry->expires > now) {
+            CopyContact(*entry, out);
+            pthread_mutex_unlock(&store->cache_mutex);
+            return out->found;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&store->cache_mutex);
+
+    char sql[420];
+    snprintf(sql, sizeof(sql),
+             "SELECT r.username, r.alias, r.conRemark, r.nickname, i.reserved2, i.reserved1 "
+             "FROM rcontact r LEFT JOIN img_flag i ON i.username = r.username WHERE r.username = '%s' LIMIT 1",
+             id);
+    ContactQueryContext context{out};
+    pthread_mutex_lock(&store->mutex);
+    const bool joined = WcdbQuery(store->db, sql, ContactQueryRow, &context);
+    if (!joined || !out->found) {
+        // A database without the optional img_flag table (fixtures, old builds) must still
+        // resolve contacts. Query the required table alone, with the avatar columns as NULL.
+        *out = Contact{};
+        snprintf(sql, sizeof(sql),
+                 "SELECT username, alias, conRemark, nickname, NULL, NULL FROM rcontact WHERE username = '%s' LIMIT 1",
+                 id);
+        WcdbQuery(store->db, sql, ContactQueryRow, &context);
+    }
+    pthread_mutex_unlock(&store->mutex);
+    CacheContact(store, *out, out->found ? kContactTtlMs : 5000);
+    return out->found;
+}
+
+bool AvatarQueryLocked(Store *store, const char *username, char *out, size_t capacity) {
+    // Caller holds store->mutex. The callback copies whichever cached URL is usable.
+    struct Context {
+        char *out;
+        size_t capacity;
+        bool found;
+    } context{out, capacity, false};
+    char sql[300];
+    snprintf(sql, sizeof(sql), "SELECT reserved2, reserved1 FROM img_flag WHERE username = '%s' LIMIT 1", username);
+    WcdbQuery(
+        store->db, sql,
+        [](Wcdb *db, void *stmt, void *raw) -> bool {
+            auto *ctx = static_cast<Context *>(raw);
+            for (int column = 0; column < 2; ++column) {
+                const char *url = WcdbText(db, stmt, column);
+                if (url && (!strncmp(url, "http://", 7) || !strncmp(url, "https://", 8)) &&
+                    strlen(url) < ctx->capacity) {
+                    snprintf(ctx->out, ctx->capacity, "%s", url);
+                    ctx->found = true;
+                    break;
+                }
+            }
+            return false;
+        },
+        &context);
+    return context.found;
+}
+
+void CacheAvatar(Store *store, const char *id, const char *url) {
+    if (!store || !id || !*id || !url || !*url) return;
+    const long long now = CacheNow();
+    pthread_mutex_lock(&store->cache_mutex);
+    const unsigned bucket = HashText(id) % kAvatarBuckets;
+    AvatarCacheEntry *entry = nullptr;
+    for (AvatarCacheEntry *p = store->avatars[bucket]; p; p = p->next)
+        if (!strcmp(p->id, id)) {
+            entry = p;
+            break;
+        }
+    if (!entry) {
+        if (store->avatar_entries >= kAvatarLimit) {
+            for (int i = 0; i < kAvatarBuckets; ++i) {
+                AvatarCacheEntry *p = store->avatars[i];
+                while (p) {
+                    AvatarCacheEntry *next = p->next;
+                    free(p);
+                    p = next;
+                }
+                store->avatars[i] = nullptr;
+            }
+            store->avatar_entries = 0;
+        }
+        entry = static_cast<AvatarCacheEntry *>(calloc(1, sizeof(AvatarCacheEntry)));
+        if (!entry) {
+            pthread_mutex_unlock(&store->cache_mutex);
+            return;
+        }
+        entry->next = store->avatars[bucket];
+        store->avatars[bucket] = entry;
+        ++store->avatar_entries;
+    }
+    CopyText(entry->id, sizeof(entry->id), id);
+    CopyText(entry->url, sizeof(entry->url), url);
+    entry->expires = now + kAvatarTtlMs;
+    pthread_mutex_unlock(&store->cache_mutex);
+}
+
+bool AvatarLookup(Store *store, const char *id, char *out, size_t capacity) {
+    out[0] = 0;
+    if (!store || !store->db || !id || !*id || strlen(id) >= 80 || !SafeSql(id)) return false;
+    const long long now = CacheNow();
+    pthread_mutex_lock(&store->cache_mutex);
+    for (AvatarCacheEntry *entry = store->avatars[HashText(id) % kAvatarBuckets]; entry; entry = entry->next) {
+        if (strcmp(entry->id, id)) continue;
+        if (entry->expires > now) {
+            CopyText(out, capacity, entry->url);
+            pthread_mutex_unlock(&store->cache_mutex);
+            return out[0] != 0;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&store->cache_mutex);
+    pthread_mutex_lock(&store->mutex);
+    const bool found = AvatarQueryLocked(store, id, out, capacity);
+    pthread_mutex_unlock(&store->mutex);
+    if (found) CacheAvatar(store, id, out);
+    return found;
 }
 } // namespace
 
@@ -85,11 +368,18 @@ Store *CreateStoreEx(const char *library, const char *path, const void *key, int
         free(store);
         return nullptr;
     }
+    if (pthread_mutex_init(&store->cache_mutex, nullptr)) {
+        pthread_mutex_destroy(&store->send_mutex);
+        pthread_mutex_destroy(&store->mutex);
+        free(store);
+        return nullptr;
+    }
     store->db = WcdbOpenEx(library, path, key, key_size, 0, compatibility, 0, 1);
     if (!store->db) {
         snprintf(store->error, sizeof(store->error), "open failed: %s", WcdbError(nullptr));
-        pthread_mutex_destroy(&store->mutex);
+        pthread_mutex_destroy(&store->cache_mutex);
         pthread_mutex_destroy(&store->send_mutex);
+        pthread_mutex_destroy(&store->mutex);
         free(store);
         return nullptr;
     }
@@ -107,9 +397,69 @@ Store *CreateStoreEx(const char *library, const char *path, const void *key, int
     return store;
 }
 
+namespace {
+void ClearCachesLocked(Store *store) {
+    for (int i = 0; i < kContactBuckets; ++i) {
+        ContactCacheEntry *entry = store->contacts[i];
+        while (entry) {
+            ContactCacheEntry *next = entry->next;
+            free(entry);
+            entry = next;
+        }
+        store->contacts[i] = nullptr;
+    }
+    store->contact_entries = 0;
+    for (int i = 0; i < kAvatarBuckets; ++i) {
+        AvatarCacheEntry *entry = store->avatars[i];
+        while (entry) {
+            AvatarCacheEntry *next = entry->next;
+            free(entry);
+            entry = next;
+        }
+        store->avatars[i] = nullptr;
+    }
+    store->avatar_entries = 0;
+    for (auto &room : store->rooms) {
+        free(room.memberlist);
+        free(room.displayname);
+        free(room.roomdata);
+        room = RoomCacheEntry{};
+    }
+}
+} // namespace
+
+void StoreInvalidateCaches(Store *store) {
+    if (!store) return;
+    pthread_mutex_lock(&store->cache_mutex);
+    ClearCachesLocked(store);
+    pthread_mutex_unlock(&store->cache_mutex);
+}
+
 void DestroyStore(Store *store) {
     if (!store) return;
     if (store->db) WcdbClose(store->db);
+    for (int i = 0; i < kContactBuckets; ++i) {
+        ContactCacheEntry *entry = store->contacts[i];
+        while (entry) {
+            ContactCacheEntry *next = entry->next;
+            free(entry);
+            entry = next;
+        }
+    }
+    for (int i = 0; i < kAvatarBuckets; ++i) {
+        AvatarCacheEntry *entry = store->avatars[i];
+        while (entry) {
+            AvatarCacheEntry *next = entry->next;
+            free(entry);
+            entry = next;
+        }
+    }
+    for (auto &room : store->rooms) {
+        free(room.memberlist);
+        free(room.displayname);
+        free(room.roomdata);
+    }
+    pthread_mutex_destroy(&store->cache_mutex);
     pthread_mutex_destroy(&store->mutex);
     pthread_mutex_destroy(&store->send_mutex);
     free(store);
@@ -199,31 +549,24 @@ namespace {
 // The public head-image URL WeChat cached for a contact (`img_flag`: reserved2 is the large
 // picture, reserved1 the small one). Caller holds the store lock. False when there is none, or
 // when the table does not exist: an avatar is never worth failing a lookup over.
-struct AvatarContext {
-    char *out;
-    size_t capacity;
-    bool found;
-};
-bool AvatarRow(Wcdb *db, void *stmt, void *context) {
-    auto *avatar = static_cast<AvatarContext *>(context);
-    for (int column = 0; column < 2; ++column) {
-        const char *url = WcdbText(db, stmt, column);
-        if (url && (!strncmp(url, "http://", 7) || !strncmp(url, "https://", 8)) && strlen(url) < avatar->capacity) {
-            memcpy(avatar->out, url, strlen(url) + 1);
-            avatar->found = true;
-            break;
-        }
-    }
-    return false;
-}
 bool AvatarLocked(Store *store, const char *username, char *out, size_t capacity) {
     out[0] = 0;
-    if (!SafeSql(username)) return false;
-    char sql[300];
-    snprintf(sql, sizeof(sql), "SELECT reserved2, reserved1 FROM img_flag WHERE username = '%s' LIMIT 1", username);
-    AvatarContext context{out, capacity, false};
-    WcdbQuery(store->db, sql, AvatarRow, &context);
-    return context.found;
+    if (!store || !store->db || !username || strlen(username) >= 80 || !SafeSql(username)) return false;
+    const long long now = CacheNow();
+    pthread_mutex_lock(&store->cache_mutex);
+    for (AvatarCacheEntry *entry = store->avatars[HashText(username) % kAvatarBuckets]; entry; entry = entry->next) {
+        if (strcmp(entry->id, username)) continue;
+        if (entry->expires > now) {
+            CopyText(out, capacity, entry->url);
+            pthread_mutex_unlock(&store->cache_mutex);
+            return out[0] != 0;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&store->cache_mutex);
+    const bool found = AvatarQueryLocked(store, username, out, capacity);
+    if (found) CacheAvatar(store, username, out);
+    return found;
 }
 
 cJSON *UserObject(const char *username, const char *alias, const char *remark, const char *nickname,
@@ -312,46 +655,17 @@ cJSON *ContactList(Store *store, const char *sql, int kind, int limit) {
     return result;
 }
 
-struct OneContext {
-    Store *store;
-    cJSON *object;
-    int kind;
-};
-
-bool OneRow(Wcdb *db, void *stmt, void *context) {
-    auto *one = static_cast<OneContext *>(context);
-    const char *username = WcdbText(db, stmt, 0);
-    const char *alias = WcdbText(db, stmt, 1);
-    const char *remark = WcdbText(db, stmt, 2);
-    const char *nickname = WcdbText(db, stmt, 3);
-    if (one->kind == 1) {
-        char avatar[512];
-        AvatarLocked(one->store, username, avatar, sizeof(avatar));
-        one->object = UserObject(username, alias, remark, nickname, avatar);
-    } else {
-        cJSON *object = cJSON_CreateObject();
-        if (object) {
-            cJSON_AddStringToObject(object, "id", username ? username : "");
-            const char *name = ContactName(alias, remark, nickname);
-            if (name && *name) cJSON_AddStringToObject(object, "name", name);
-            if (one->kind == 2)
-                cJSON_AddNumberToObject(object, "type", username && strstr(username, "@chatroom") ? 0 : 1);
-        }
-        one->object = object;
-    }
-    return false;
-}
-
 cJSON *OneContact(Store *store, const char *id, int kind) {
-    if (!store || !store->db || !SafeSql(id)) return nullptr;
-    pthread_mutex_lock(&store->mutex);
-    char sql[400];
-    snprintf(sql, sizeof(sql),
-             "SELECT username, alias, conRemark, nickname FROM rcontact WHERE username = '%s' LIMIT 1", id);
-    OneContext context{store, nullptr, kind};
-    WcdbQuery(store->db, sql, OneRow, &context);
-    pthread_mutex_unlock(&store->mutex);
-    return context.object;
+    Contact contact;
+    if (!ContactLookup(store, id, &contact) || !contact.found) return nullptr;
+    if (kind == 1) return UserObject(contact.id, contact.alias, contact.remark, contact.nickname, contact.avatar);
+    cJSON *object = cJSON_CreateObject();
+    if (!object) return nullptr;
+    cJSON_AddStringToObject(object, "id", contact.id);
+    const char *name = ContactName(contact.alias, contact.remark, contact.nickname);
+    if (name && *name) cJSON_AddStringToObject(object, "name", name);
+    if (kind == 2) cJSON_AddNumberToObject(object, "type", strstr(contact.id, "@chatroom") ? 0 : 1);
+    return object;
 }
 
 bool Cursor(const char *next, long long *cursor) {
@@ -367,11 +681,7 @@ cJSON *StoreUserGet(Store *store, const char *user_id) { return OneContact(store
 bool StoreAvatar(Store *store, const char *user_id, char *out, size_t capacity) {
     if (!out || capacity == 0) return false;
     out[0] = 0;
-    if (!store || !store->db || !SafeSql(user_id)) return false;
-    pthread_mutex_lock(&store->mutex);
-    const bool found = AvatarLocked(store, user_id, out, capacity);
-    pthread_mutex_unlock(&store->mutex);
-    return found;
+    return AvatarLookup(store, user_id, out, capacity);
 }
 cJSON *StoreGuildGet(Store *store, const char *guild_id) { return OneContact(store, guild_id, 0); }
 
@@ -528,6 +838,82 @@ bool LoadChatroom(Store *store, const char *guild_id, Chatroom *room) {
         FreeChatroom(room);
         return false;
     }
+    return true;
+}
+
+// Copies a cache entry into caller-owned buffers, exactly like LoadChatroom's own result.
+void CopyRoom(const RoomCacheEntry &entry, Chatroom *room) {
+    room->memberlist = entry.memberlist ? strdup(entry.memberlist) : nullptr;
+    room->displayname = entry.displayname ? strdup(entry.displayname) : nullptr;
+    room->roomdata_size = entry.roomdata_size;
+    room->roomdata = nullptr;
+    if (entry.roomdata && entry.roomdata_size > 0) {
+        room->roomdata = static_cast<char *>(malloc(static_cast<size_t>(entry.roomdata_size)));
+        if (room->roomdata)
+            memcpy(room->roomdata, entry.roomdata, static_cast<size_t>(entry.roomdata_size));
+        else
+            room->roomdata_size = 0;
+    }
+    snprintf(room->roomowner, sizeof(room->roomowner), "%s", entry.owner);
+}
+
+void CacheRoom(Store *store, const char *name, const Chatroom &room) {
+    const long long now = CacheNow();
+    pthread_mutex_lock(&store->cache_mutex);
+    RoomCacheEntry *slot = nullptr;
+    for (auto &entry : store->rooms) {
+        if (entry.used && !strcmp(entry.name, name)) {
+            slot = &entry;
+            break;
+        }
+        if (!entry.used && !slot) slot = &entry;
+    }
+    if (!slot) {
+        // All 64 slots are live (a user in more than 64 groups): replace the oldest.
+        slot = &store->rooms[0];
+        for (auto &entry : store->rooms)
+            if (entry.expires < slot->expires) slot = &entry;
+    }
+    free(slot->memberlist);
+    free(slot->displayname);
+    free(slot->roomdata);
+    slot->memberlist = room.memberlist ? strdup(room.memberlist) : nullptr;
+    slot->displayname = room.displayname ? strdup(room.displayname) : nullptr;
+    slot->roomdata = nullptr;
+    slot->roomdata_size = room.roomdata_size;
+    if (room.roomdata && room.roomdata_size > 0) {
+        slot->roomdata = static_cast<char *>(malloc(static_cast<size_t>(room.roomdata_size)));
+        if (slot->roomdata)
+            memcpy(slot->roomdata, room.roomdata, static_cast<size_t>(room.roomdata_size));
+        else
+            slot->roomdata_size = 0;
+    }
+    slot->used = true;
+    CopyText(slot->name, sizeof(slot->name), name);
+    CopyText(slot->owner, sizeof(slot->owner), room.roomowner);
+    slot->expires = now + kRoomTtlMs;
+    pthread_mutex_unlock(&store->cache_mutex);
+}
+
+// The roster of a group, typically requested twice per group message (once for the membership,
+// once for the guild object). The database row is copied once and reused for a few seconds; the
+// copies handed to callers stay private, so SplitMembers can still mutate them in place.
+bool LoadChatroomCached(Store *store, const char *guild_id, Chatroom *room) {
+    if (!store || !guild_id || !*guild_id) return false;
+    const long long now = CacheNow();
+    pthread_mutex_lock(&store->cache_mutex);
+    for (const auto &entry : store->rooms) {
+        if (!entry.used || strcmp(entry.name, guild_id)) continue;
+        if (entry.expires > now) {
+            CopyRoom(entry, room);
+            pthread_mutex_unlock(&store->cache_mutex);
+            return true;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&store->cache_mutex);
+    if (!LoadChatroom(store, guild_id, room)) return false;
+    CacheRoom(store, guild_id, *room);
     return true;
 }
 
@@ -702,7 +1088,7 @@ cJSON *StoreGuildMemberList(Store *store, const char *guild_id, const char *next
         if (!end || *end || offset < 0) return nullptr;
     }
     Chatroom room{};
-    if (!LoadChatroom(store, guild_id, &room)) return nullptr;
+    if (!LoadChatroomCached(store, guild_id, &room)) return nullptr;
     const char *ids[kMemberMax];
     const char *names[kMemberMax];
     const int total = SplitMembers(room.memberlist, ids, kMemberMax);
@@ -738,7 +1124,7 @@ cJSON *StoreGuildMemberList(Store *store, const char *guild_id, const char *next
 cJSON *StoreGuildMemberGet(Store *store, const char *guild_id, const char *user_id) {
     if (!store || !store->db || !SafeSql(user_id)) return nullptr;
     Chatroom room{};
-    if (!LoadChatroom(store, guild_id, &room)) return nullptr;
+    if (!LoadChatroomCached(store, guild_id, &room)) return nullptr;
     const char *ids[kMemberMax];
     const char *names[kMemberMax];
     const int total = SplitMembers(room.memberlist, ids, kMemberMax);
@@ -757,7 +1143,7 @@ cJSON *StoreGuildMemberGet(Store *store, const char *guild_id, const char *user_
 
 cJSON *StoreGuildRoleList(Store *store, const char *guild_id) {
     Chatroom room{};
-    if (!LoadChatroom(store, guild_id, &room)) return nullptr;
+    if (!LoadChatroomCached(store, guild_id, &room)) return nullptr;
     FreeChatroom(&room);
     cJSON *result = cJSON_CreateObject();
     cJSON *data = cJSON_CreateArray();
@@ -776,7 +1162,7 @@ cJSON *StoreGuildRoleList(Store *store, const char *guild_id) {
 cJSON *StoreMemberRoleList(Store *store, const char *guild_id, const char *user_id) {
     if (!store || !store->db || !SafeSql(user_id)) return nullptr;
     Chatroom room{};
-    if (!LoadChatroom(store, guild_id, &room)) return nullptr;
+    if (!LoadChatroomCached(store, guild_id, &room)) return nullptr;
     const bool owner = !strcmp(room.roomowner, user_id);
     // Read the admin bit before splitting mutates the member list.
     const bool admin = !owner && RoomAdmin(room.roomdata, room.roomdata_size, user_id);
@@ -799,7 +1185,7 @@ cJSON *StoreAtAllQuota(Store *store, const char *guild_id) {
     if (!store || !store->db || !strstr(guild_id, "@chatroom")) return nullptr;
     const char *self = StoreSelfId(store);
     Chatroom room{};
-    if (!*self || !LoadChatroom(store, guild_id, &room)) return nullptr;
+    if (!*self || !LoadChatroomCached(store, guild_id, &room)) return nullptr;
     const bool owner = !strcmp(room.roomowner, self);
     const bool allowed = owner || RoomAdmin(room.roomdata, room.roomdata_size, self);
     FreeChatroom(&room);
@@ -1419,6 +1805,198 @@ cJSON *StoreMessageList(Store *store, const char *channel_id, const char *next, 
     return result;
 }
 
+// ---- search and context ---------------------------------------------------------------------
+namespace {
+// Escapes a user string for a single-quoted SQL literal used with LIKE ... ESCAPE '\'.
+bool SqlLike(const char *input, char *out, size_t capacity) {
+    size_t used = 0;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(input); *p; ++p) {
+        const char *replacement = nullptr;
+        if (*p == '\'')
+            replacement = "''";
+        else if (*p == '\\')
+            replacement = "\\\\";
+        else if (*p == '%')
+            replacement = "\\%";
+        else if (*p == '_')
+            replacement = "\\_";
+        const size_t need = replacement ? strlen(replacement) : 1;
+        if (used + need + 1 >= capacity) return false;
+        if (replacement)
+            memcpy(out + used, replacement, need);
+        else
+            out[used] = static_cast<char>(*p);
+        used += need;
+    }
+    out[used] = 0;
+    return true;
+}
+
+bool SearchCursor(const char *next, long long *time, long long *id) {
+    *time = 0;
+    *id = 0;
+    if (!next || !*next) return true;
+    char *end = nullptr;
+    const long long parsed_time = strtoll(next, &end, 10);
+    if (!end || *end != ':' || parsed_time < 0) return false;
+    char *end2 = nullptr;
+    const long long parsed_id = strtoll(end + 1, &end2, 10);
+    if (!end2 || *end2 || parsed_id <= 0) return false;
+    *time = parsed_time;
+    *id = parsed_id;
+    return true;
+}
+} // namespace
+
+cJSON *StoreMessageSearch(Store *store, const char *query, const char *channel_id, const char *user_id,
+                          long long before, long long after, const char *next, int limit) {
+    if (!store || !store->db || !query || !*query || strlen(query) > 240) return nullptr;
+    if (channel_id && *channel_id && !SafeSql(channel_id)) return nullptr;
+    if (limit < 1) limit = 20;
+    if (limit > 50) limit = 50;
+    long long cursor_time = 0, cursor_id = 0;
+    if (!SearchCursor(next, &cursor_time, &cursor_id)) return nullptr;
+    char pattern[640];
+    if (!SqlLike(query, pattern, sizeof(pattern))) return nullptr;
+    char where[1600];
+    int written = snprintf(where, sizeof(where), "content LIKE '%%%s%%' ESCAPE '\\'", pattern);
+    if (written < 0 || static_cast<size_t>(written) >= sizeof(where)) return nullptr;
+    if (channel_id && *channel_id) {
+        written +=
+            snprintf(where + written, sizeof(where) - static_cast<size_t>(written), " AND talker = '%s'", channel_id);
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(where)) return nullptr;
+    }
+    if (before > 0) {
+        written +=
+            snprintf(where + written, sizeof(where) - static_cast<size_t>(written), " AND createTime < %lld", before);
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(where)) return nullptr;
+    }
+    if (after > 0) {
+        written +=
+            snprintf(where + written, sizeof(where) - static_cast<size_t>(written), " AND createTime > %lld", after);
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(where)) return nullptr;
+    }
+    if (cursor_id > 0) {
+        written += snprintf(where + written, sizeof(where) - static_cast<size_t>(written),
+                            " AND (createTime < %lld OR (createTime = %lld AND msgId < %lld))", cursor_time,
+                            cursor_time, cursor_id);
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(where)) return nullptr;
+    }
+    constexpr int kSearchBatch = 200;
+    char sql[2300];
+    snprintf(sql, sizeof(sql), "SELECT %s FROM message WHERE %s ORDER BY createTime DESC, msgId DESC LIMIT %d",
+             kRowColumns, where, kSearchBatch);
+    Row rows[kSearchBatch];
+    int count = 0;
+    if (!FetchRows(store, sql, rows, kSearchBatch, &count)) {
+        for (int i = 0; i < count; ++i) FreeRow(rows[i]);
+        return nullptr;
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON *data = cJSON_CreateArray();
+    if (!result || !data) {
+        cJSON_Delete(result);
+        cJSON_Delete(data);
+        for (int i = 0; i < count; ++i) FreeRow(rows[i]);
+        return nullptr;
+    }
+    cJSON_AddItemToObject(result, "data", data);
+    int found = 0, scanned = 0;
+    long long last_time = 0, last_id = 0;
+    for (int i = 0; i < count && found < limit; ++i) {
+        Row &row = rows[i];
+        last_time = row.create_time;
+        last_id = row.id;
+        ++scanned;
+        Decoded decoded;
+        DecodeMessage(View(row), store->self_id, &decoded);
+        if (!decoded.deliver) {
+            FreeRow(row);
+            continue;
+        }
+        if (user_id && *user_id) {
+            const char *sender = row.is_send && store->self_id[0] ? store->self_id
+                                 : decoded.sender[0]              ? decoded.sender
+                                                                  : (row.talker ? row.talker : "");
+            if (strcmp(sender, user_id)) {
+                FreeRow(row);
+                continue;
+            }
+        }
+        cJSON *message = BuildMessage(store, row, decoded, nullptr);
+        FreeRow(row);
+        if (!message) continue;
+        cJSON_AddItemToArray(data, message);
+        ++found;
+    }
+    // Free any rows the limit stopped us from examining. They are not part of the page.
+    for (int i = scanned; i < count; ++i) FreeRow(rows[i]);
+    if ((found == limit || scanned == count) && count == kSearchBatch) {
+        char token[48];
+        snprintf(token, sizeof(token), "%lld:%lld", last_time, last_id);
+        cJSON_AddStringToObject(result, "next", token);
+    } else if (found == limit && count < kSearchBatch) {
+        char token[48];
+        snprintf(token, sizeof(token), "%lld:%lld", last_time, last_id);
+        cJSON_AddStringToObject(result, "next", token);
+    }
+    return result;
+}
+
+cJSON *StoreMessageContext(Store *store, const char *channel_id, const char *message_id, int before, int after) {
+    if (!store || !store->db || !SafeSql(channel_id) || !AllDigits(message_id)) return nullptr;
+    if (before < 0) before = 0;
+    if (after < 0) after = 0;
+    if (before > 40) before = 40;
+    if (after > 40) after = 40;
+    HistoryPos anchor;
+    if (!CursorOf(store, atoll(message_id), &anchor)) return nullptr;
+    cJSON *target = StoreMessageGet(store, channel_id, message_id);
+    if (!target) return nullptr;
+    Page older, newer;
+    bool ok = CollectPage(store, channel_id, false, true, anchor, before, &older);
+    ok = ok && CollectPage(store, channel_id, true, true, anchor, after, &newer);
+    if (!ok) {
+        FreePage(older);
+        FreePage(newer);
+        cJSON_Delete(target);
+        return nullptr;
+    }
+    ReversePage(older);
+    cJSON *result = cJSON_CreateObject();
+    cJSON *data = cJSON_CreateArray();
+    if (!result || !data) {
+        cJSON_Delete(result);
+        cJSON_Delete(data);
+        FreePage(older);
+        FreePage(newer);
+        cJSON_Delete(target);
+        return nullptr;
+    }
+    cJSON_AddItemToObject(result, "data", data);
+    for (int i = 0; i < older.count; ++i) cJSON_AddItemToArray(data, older.messages[i]);
+    cJSON_AddItemToArray(data, target);
+    for (int i = 0; i < newer.count; ++i) cJSON_AddItemToArray(data, newer.messages[i]);
+    cJSON_AddNumberToObject(result, "anchor", older.count);
+    HistoryPos oldest = older.count ? HistoryPos{older.times[0], older.ids[0]} : anchor;
+    HistoryPos newest = newer.count ? HistoryPos{newer.times[newer.count - 1], newer.ids[newer.count - 1]} : anchor;
+    char token[32];
+    if (HasBeyond(store, channel_id, oldest, false)) {
+        snprintf(token, sizeof(token), "%lld", older.count ? older.ids[0] : anchor.id);
+        cJSON_AddStringToObject(result, "prev", token);
+    }
+    if (HasBeyond(store, channel_id, newest, true)) {
+        snprintf(token, sizeof(token), "%lld", newer.count ? newer.ids[newer.count - 1] : anchor.id);
+        cJSON_AddStringToObject(result, "next", token);
+    }
+    // The page arrays borrowed their cJSON pointers into `data`; clearing the counts makes
+    // FreePage a no-op. FreePage is still used by the error path above.
+    older.count = newer.count = 0;
+    FreePage(older);
+    FreePage(newer);
+    return result;
+}
+
 // ---- media files ------------------------------------------------------------------------------
 namespace {
 bool SafeName(const char *name) {
@@ -1988,4 +2566,251 @@ cJSON *StoreGuildObject(Store *store, const char *id) {
     if (guild) cJSON_AddStringToObject(guild, "id", id ? id : "");
     return guild;
 }
+
+// ---- conversations, contacts, notices and requests -------------------------------------------
+namespace {
+struct ConversationContext {
+    cJSON *data;
+    int rows;
+    int limit;
+};
+
+bool ConversationRow(Wcdb *db, void *stmt, void *raw) {
+    auto *context = static_cast<ConversationContext *>(raw);
+    if (context->rows > context->limit) return false;
+    const char *username = WcdbText(db, stmt, 0);
+    const char *remark = WcdbText(db, stmt, 12);
+    const char *alias = WcdbText(db, stmt, 13);
+    const char *nickname = WcdbText(db, stmt, 14);
+    cJSON *item = cJSON_CreateObject();
+    if (!item) return false;
+    cJSON_AddStringToObject(item, "id", username ? username : "");
+    cJSON_AddNumberToObject(item, "type", username && strstr(username, "@chatroom") ? 0 : 1);
+    const char *name = ContactName(alias, remark, nickname);
+    if (name && *name) cJSON_AddStringToObject(item, "name", name);
+    cJSON_AddNumberToObject(item, "unread", static_cast<double>(WcdbInt(db, stmt, 1)));
+    cJSON_AddNumberToObject(item, "chatmode", static_cast<double>(WcdbInt(db, stmt, 2)));
+    cJSON_AddNumberToObject(item, "status", static_cast<double>(WcdbInt(db, stmt, 3)));
+    cJSON_AddNumberToObject(item, "is_send", static_cast<double>(WcdbInt(db, stmt, 4)));
+    cJSON_AddNumberToObject(item, "updated_at", static_cast<double>(WcdbInt(db, stmt, 5)));
+    cJSON_AddNumberToObject(item, "msg_type", static_cast<double>(WcdbInt(db, stmt, 6)));
+    const char *digest = WcdbText(db, stmt, 8);
+    if (digest && *digest) cJSON_AddStringToObject(item, "digest", digest);
+    const char *digest_user = WcdbText(db, stmt, 9);
+    if (digest_user && *digest_user) cJSON_AddStringToObject(item, "digest_user", digest_user);
+    cJSON_AddNumberToObject(item, "at_count", static_cast<double>(WcdbInt(db, stmt, 10)));
+    cJSON_AddNumberToObject(item, "unread_mute", static_cast<double>(WcdbInt(db, stmt, 11)));
+    cJSON_AddItemToArray(context->data, item);
+    ++context->rows;
+    return context->rows <= context->limit;
+}
+
+bool PendingFriendRow(Wcdb *db, void *stmt, void *raw) {
+    auto *context = static_cast<cJSON **>(raw);
+    const char *talker = WcdbText(db, stmt, 0);
+    const char *display = WcdbText(db, stmt, 1);
+    const char *created = WcdbText(db, stmt, 3);
+    const char *scene = WcdbText(db, stmt, 4);
+    const char *xml = WcdbText(db, stmt, 6);
+    const char *verify = WcdbText(db, stmt, 7);
+    const char *verify_name = WcdbText(db, stmt, 8);
+    char content[2048] = {}, name[256] = {};
+    if (xml && *xml) {
+        XmlSlice root = XmlDocument(xml);
+        XmlGetAttribute(root, "msg", "content", content, sizeof(content));
+        XmlGetAttribute(root, "msg", "fromnickname", name, sizeof(name));
+    }
+    if (!*content && verify) snprintf(content, sizeof(content), "%s", verify);
+    if (!*name && display) snprintf(name, sizeof(name), "%s", display);
+    if (!*name && verify_name) snprintf(name, sizeof(name), "%s", verify_name);
+    cJSON *item = cJSON_CreateObject();
+    if (!item) return false;
+    cJSON_AddStringToObject(item, "kind", "friend");
+    cJSON_AddStringToObject(item, "id", talker ? talker : "");
+    cJSON *user = cJSON_AddObjectToObject(item, "user");
+    if (user) {
+        cJSON_AddStringToObject(user, "id", talker ? talker : "");
+        if (*name) cJSON_AddStringToObject(user, "name", name);
+    }
+    if (*name) cJSON_AddStringToObject(item, "name", name);
+    if (*content) cJSON_AddStringToObject(item, "content", content);
+    if (created) cJSON_AddNumberToObject(item, "created_at", static_cast<double>(atoll(created)));
+    if (scene) cJSON_AddNumberToObject(item, "scene", static_cast<double>(atoll(scene)));
+    cJSON_AddItemToArray(*context, item);
+    return true;
+}
+
+bool PendingGuildRow(Wcdb *db, void *stmt, void *raw) {
+    auto *context = static_cast<cJSON **>(raw);
+    const char *xml = WcdbText(db, stmt, 0);
+    const char *talker = WcdbText(db, stmt, 2);
+    const char *svr = WcdbText(db, stmt, 3);
+    const char *created = WcdbText(db, stmt, 5);
+    const char *room = WcdbText(db, stmt, 6);
+    char from[128] = {}, from_name[256] = {}, content[2048] = {};
+    if (xml && *xml) {
+        XmlSlice root = XmlDocument(xml);
+        XmlGetAttribute(root, "msg", "fromusername", from, sizeof(from));
+        XmlGetAttribute(root, "msg", "fromnickname", from_name, sizeof(from_name));
+        XmlGetAttribute(root, "msg", "content", content, sizeof(content));
+    }
+    if (!*from && talker) snprintf(from, sizeof(from), "%s", talker);
+    cJSON *item = cJSON_CreateObject();
+    if (!item) return false;
+    cJSON_AddStringToObject(item, "kind", "guild");
+    if (svr && *svr && strcmp(svr, "0"))
+        cJSON_AddStringToObject(item, "id", svr);
+    else
+        cJSON_AddStringToObject(item, "id", talker ? talker : "");
+    cJSON *user = cJSON_AddObjectToObject(item, "user");
+    if (user) {
+        cJSON_AddStringToObject(user, "id", from);
+        if (*from_name) cJSON_AddStringToObject(user, "name", from_name);
+    }
+    if (*from_name) cJSON_AddStringToObject(item, "name", from_name);
+    if (*content) cJSON_AddStringToObject(item, "content", content);
+    if (created) cJSON_AddNumberToObject(item, "created_at", static_cast<double>(atoll(created)));
+    if (room && *room) {
+        cJSON *guild = cJSON_AddObjectToObject(item, "guild");
+        if (guild) cJSON_AddStringToObject(guild, "id", room);
+    }
+    cJSON_AddItemToArray(*context, item);
+    return true;
+}
+} // namespace
+
+cJSON *StoreConversationList(Store *store, const char *next, int limit) {
+    if (!store || !store->db) return nullptr;
+    long long offset = 0;
+    if (next && *next) {
+        char *end = nullptr;
+        offset = strtoll(next, &end, 10);
+        if (!end || *end || offset < 0) return nullptr;
+    }
+    if (limit < 1) limit = 50;
+    if (limit > 100) limit = 100;
+    char sql[900];
+    snprintf(sql, sizeof(sql),
+             "SELECT c.username, c.unReadCount, c.chatmode, c.status, c.isSend, c.conversationTime, c.msgType, "
+             "c.flag, c.digest, c.digestUser, c.atCount, c.unReadMuteCount, r.conRemark, r.alias, r.nickname "
+             "FROM rconversation c LEFT JOIN rcontact r ON r.username = c.username "
+             "ORDER BY c.conversationTime DESC LIMIT %d OFFSET %lld",
+             limit + 1, offset);
+    cJSON *result = cJSON_CreateObject();
+    cJSON *data = cJSON_CreateArray();
+    if (!result || !data) {
+        cJSON_Delete(result);
+        cJSON_Delete(data);
+        return nullptr;
+    }
+    cJSON_AddItemToObject(result, "data", data);
+    ConversationContext context{data, 0, limit};
+    pthread_mutex_lock(&store->mutex);
+    const bool ok = WcdbQuery(store->db, sql, ConversationRow, &context);
+    pthread_mutex_unlock(&store->mutex);
+    if (!ok) {
+        cJSON_Delete(result);
+        return nullptr;
+    }
+    if (context.rows > limit) {
+        cJSON_DeleteItemFromArray(data, cJSON_GetArraySize(data) - 1);
+        char token[32];
+        snprintf(token, sizeof(token), "%lld", offset + limit);
+        cJSON_AddStringToObject(result, "next", token);
+    }
+    return result;
+}
+
+cJSON *StoreContactSearch(Store *store, const char *query, int limit) {
+    if (!store || !store->db || !query || !*query || strlen(query) > 120) return nullptr;
+    if (limit < 1) limit = 30;
+    if (limit > 60) limit = 60;
+    char pattern[320];
+    if (!SqlLike(query, pattern, sizeof(pattern))) return nullptr;
+    char sql[1000];
+    snprintf(sql, sizeof(sql),
+             "SELECT username, alias, conRemark, nickname, rowid FROM rcontact WHERE deleteFlag = 0 AND "
+             "(nickname LIKE '%%%s%%' ESCAPE '\\' OR conRemark LIKE '%%%s%%' ESCAPE '\\' OR alias LIKE '%%%s%%' "
+             "ESCAPE '\\' OR username LIKE '%%%s%%' ESCAPE '\\') ORDER BY rowid LIMIT %d",
+             pattern, pattern, pattern, pattern, limit + 1);
+    pthread_mutex_lock(&store->mutex);
+    cJSON *result = ContactList(store, sql, 1, limit);
+    pthread_mutex_unlock(&store->mutex);
+    return result;
+}
+
+cJSON *StoreGuildAnnouncement(Store *store, const char *guild_id) {
+    if (!store || !store->db || !SafeSql(guild_id)) return nullptr;
+    struct Context {
+        cJSON *object;
+    } context{nullptr};
+    char sql[300];
+    snprintf(sql, sizeof(sql),
+             "SELECT chatroomnotice, xmlChatroomnotice, chatroomnoticePublishTime, chatroomnoticeEditor, "
+             "chatroomNoticeNew FROM chatroom WHERE chatroomname = '%s' LIMIT 1",
+             guild_id);
+    pthread_mutex_lock(&store->mutex);
+    WcdbQuery(
+        store->db, sql,
+        [](Wcdb *db, void *stmt, void *raw) -> bool {
+            auto *ctx = static_cast<Context *>(raw);
+            cJSON *result = cJSON_CreateObject();
+            if (!result) return false;
+            const char *text = WcdbText(db, stmt, 0);
+            const char *xml = WcdbText(db, stmt, 1);
+            if (text && *text) cJSON_AddStringToObject(result, "text", text);
+            if (xml && *xml) cJSON_AddStringToObject(result, "xml", xml);
+            cJSON_AddNumberToObject(result, "published_at", static_cast<double>(WcdbInt(db, stmt, 2)));
+            const char *editor = WcdbText(db, stmt, 3);
+            if (editor && *editor) cJSON_AddStringToObject(result, "editor", editor);
+            cJSON_AddBoolToObject(result, "is_new", WcdbInt(db, stmt, 4) != 0);
+            ctx->object = result;
+            return false;
+        },
+        &context);
+    pthread_mutex_unlock(&store->mutex);
+    if (context.object) cJSON_AddStringToObject(context.object, "guild_id", guild_id);
+    return context.object;
+}
+
+cJSON *StoreRequestList(Store *store, const char *kind, int limit) {
+    if (!store || !store->db) return nullptr;
+    const bool all = !kind || !*kind || !strcmp(kind, "all");
+    const bool friends = all || !strcmp(kind, "friend");
+    const bool guilds = all || !strcmp(kind, "guild");
+    if (!friends && !guilds) return nullptr;
+    if (limit < 1) limit = 20;
+    if (limit > 100) limit = 100;
+    cJSON *result = cJSON_CreateObject();
+    cJSON *data = cJSON_CreateArray();
+    if (!result || !data) {
+        cJSON_Delete(result);
+        cJSON_Delete(data);
+        return nullptr;
+    }
+    cJSON_AddItemToObject(result, "data", data);
+    if (friends) {
+        char sql[360];
+        snprintf(sql, sizeof(sql),
+                 "SELECT talker, displayName, state, lastModifiedTime, addScene, fmsgType, fmsgContent, "
+                 "contentVerifyContent, contentNickname FROM fmessage_conversation "
+                 "WHERE state = 1 AND fmsgIsSend = 0 ORDER BY lastModifiedTime DESC LIMIT %d",
+                 limit);
+        pthread_mutex_lock(&store->mutex);
+        WcdbQuery(store->db, sql, PendingFriendRow, &data);
+        pthread_mutex_unlock(&store->mutex);
+    }
+    if (guilds) {
+        char sql[360];
+        snprintf(sql, sizeof(sql),
+                 "SELECT msgContent, isSend, talker, svrId, type, createTime, chatroomName FROM fmessage_msginfo "
+                 "WHERE chatroomName != '' AND isSend = 0 ORDER BY createTime DESC LIMIT %d",
+                 limit);
+        pthread_mutex_lock(&store->mutex);
+        WcdbQuery(store->db, sql, PendingGuildRow, &data);
+        pthread_mutex_unlock(&store->mutex);
+    }
+    return result;
+}
+
 } // namespace satori

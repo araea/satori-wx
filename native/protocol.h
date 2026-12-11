@@ -9,7 +9,14 @@ struct Multipart;
 // Upper bound (exclusive) for one serialized event or signal. Events live on the heap, so this
 // only caps a single message; long WeChat texts and rich elements fit comfortably.
 constexpr size_t kEventSize = 131072;
-constexpr unsigned kHistory = 64;
+// Replay capacity. The old 64-event ring was smaller than a single minute of a busy group.
+// 4096 entries is ~64x the old replay window; the byte cap (protocol.cpp) bounds the actual
+// memory, so a burst of maximum-size events evicts old ones instead of growing without limit.
+constexpr unsigned kHistory = 4096;
+constexpr size_t kHistoryBytes = 8u << 20;
+// How many history events one client may be fed per poll iteration. Kept small so a client
+// reconnecting with a long cursor cannot monopolise the loop.
+constexpr unsigned kReplayBurst = 64;
 struct Method {
     const char *name;
     const char *fields;
@@ -17,8 +24,13 @@ struct Method {
 };
 extern const Method kMethods[];
 extern const size_t kMethodCount;
+// Module-only routes (`internal/...`). They are not standard methods and never appear in
+// login.features; the client discovers them through /v1/internal/capabilities.actions.
+extern const Method kInternalMethods[];
+extern const size_t kInternalMethodCount;
 extern const Method kAtAllQuota; // internal/at_all_quota, served like a method but not a feature
 const Method *FindMethod(const char *name);
+const Method *FindInternalMethod(const char *name);
 bool ValidateParams(const Method &method, const cJSON *body);
 cJSON *Json(const char *data, size_t size);
 bool Utf8(const char *data, size_t size);

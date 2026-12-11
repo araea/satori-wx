@@ -181,11 +181,27 @@ const Method kMethods[] = {
     {"guild.member.approve", "message_id:s approve:b comment:?s", false},
 };
 const size_t kMethodCount = sizeof(kMethods) / sizeof(kMethods[0]);
+// Module-only routes. Their answers are read-only except where noted; none is a Satori
+// standard method, so they stay out of login.features and out of standard_methods.
+const Method kInternalMethods[] = {
+    {"internal/conversation.list", "next:?s limit:?n", false},
+    {"internal/message.search", "query:s channel_id:?s user_id:?s before:?n after:?n next:?s limit:?n", false},
+    {"internal/message.context", "channel_id:s message_id:s before:?n after:?n", false},
+    {"internal/contact.search", "query:s limit:?n", false},
+    {"internal/guild.announcement", "guild_id:s", false},
+    {"internal/request.list", "kind:?s limit:?n", false},
+};
+const size_t kInternalMethodCount = sizeof(kInternalMethods) / sizeof(kInternalMethods[0]);
 // Not a standard method, so outside kMethods (and login.features): the same name and answer as
 // satori-qq's internal/at_all_quota, which clients ask before sending <at type="all"/>.
 const Method kAtAllQuota = {"internal/at_all_quota", "channel_id:?s guild_id:?s", false};
 const Method *FindMethod(const char *name) {
     for (const auto &method : kMethods)
+        if (!strcmp(name, method.name)) return &method;
+    return nullptr;
+}
+const Method *FindInternalMethod(const char *name) {
+    for (const auto &method : kInternalMethods)
         if (!strcmp(name, method.name)) return &method;
     return nullptr;
 }
@@ -823,11 +839,14 @@ struct EventBus {
     pthread_mutex_t mutex;
     int fd;
     unsigned head, count;
+    size_t bytes;
     struct {
         bool meta;
+        size_t size;
         char *json;
-    } entries[32];
+    } entries[256];
 };
+constexpr size_t kBusBytes = 4u << 20;
 EventBus *CreateBus() {
     auto *bus = static_cast<EventBus *>(calloc(1, sizeof(EventBus)));
     if (!bus) return nullptr;
@@ -860,14 +879,16 @@ bool Publish(EventBus *bus, const char *json, bool meta) {
     if (!copy) return false;
     memcpy(copy, json, size + 1);
     pthread_mutex_lock(&bus->mutex);
-    if (bus->count == 32) {
+    if (bus->count == sizeof(bus->entries) / sizeof(bus->entries[0]) || bus->bytes + size > kBusBytes) {
         pthread_mutex_unlock(&bus->mutex);
         free(copy);
         return false;
     }
-    auto &entry = bus->entries[(bus->head + bus->count++) % 32];
+    auto &entry = bus->entries[(bus->head + bus->count++) % (sizeof(bus->entries) / sizeof(bus->entries[0]))];
     entry.meta = meta;
+    entry.size = size;
     entry.json = copy;
+    bus->bytes += size;
     pthread_mutex_unlock(&bus->mutex);
     uint64_t one = 1;
     while (write(bus->fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
@@ -886,8 +907,10 @@ char *Take(EventBus *bus, bool *meta) {
         auto &entry = bus->entries[bus->head];
         json = entry.json;
         *meta = entry.meta;
+        bus->bytes -= entry.size;
         entry.json = nullptr;
-        bus->head = (bus->head + 1) % 32;
+        entry.size = 0;
+        bus->head = (bus->head + 1) % (sizeof(bus->entries) / sizeof(bus->entries[0]));
         --bus->count;
     }
     pthread_mutex_unlock(&bus->mutex);
@@ -897,6 +920,7 @@ struct Hub {
     cJSON *meta;
     uint64_t epoch, latest, floor, lost_through;
     unsigned head, count;
+    size_t bytes;
     struct {
         uint64_t sn;
         bool login_event;
@@ -965,12 +989,22 @@ bool CanDeliver(Hub *hub, uint64_t cursor, uint64_t replay_until) {
     return CanResume(hub, cursor) && (cursor >= hub->lost_through || replay_until >= hub->lost_through);
 }
 const char *NextEvent(Hub *hub, uint64_t *cursor, uint64_t replay_until) {
-    for (unsigned i = 0; i < hub->count; ++i) {
+    // The ring is ordered by sn. Binary search for the first entry after the client's cursor;
+    // the old linear scan was O(n) per event and O(n²) for a full replay.
+    unsigned lo = 0, hi = hub->count;
+    while (lo < hi) {
+        const unsigned mid = lo + (hi - lo) / 2;
+        const auto &event = hub->history[(hub->head + mid) % kHistory];
+        if (event.sn <= *cursor)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (unsigned i = lo; i < hub->count; ++i) {
         const auto &event = hub->history[(hub->head + i) % kHistory];
-        if (event.sn > *cursor) {
-            *cursor = event.sn;
-            if (!event.login_event || event.sn > replay_until) return event.json;
-        }
+        if (event.sn <= *cursor) continue;
+        *cursor = event.sn;
+        if (!event.login_event || event.sn > replay_until) return event.json;
     }
     *cursor = hub->latest;
     return nullptr;
@@ -1153,10 +1187,12 @@ char *Apply(Hub *hub, const char *json, bool meta) {
         NotifyStateChanged();
     }
     ++hub->latest;
-    if (hub->count == kHistory) {
+    const size_t stored_size = strlen(stored);
+    while (hub->count == kHistory || (hub->count && hub->bytes + stored_size > kHistoryBytes)) {
         auto &old = hub->history[hub->head];
         if (!old.login_event) hub->floor = old.sn;
         hub->lost_through = old.sn;
+        hub->bytes -= old.json ? strlen(old.json) : 0;
         free(old.json);
         old.json = nullptr;
         hub->head = (hub->head + 1) % kHistory;
@@ -1166,6 +1202,7 @@ char *Apply(Hub *hub, const char *json, bool meta) {
     entry.sn = hub->latest;
     entry.login_event = login_event;
     entry.json = stored;
+    hub->bytes += stored_size;
     cJSON_Delete(body);
     return signal;
 }

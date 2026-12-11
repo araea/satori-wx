@@ -132,6 +132,14 @@ cJSON *StoreGuildMemberGet(Store *, const char *, const char *) { return nullptr
 cJSON *StoreGuildRoleList(Store *, const char *) { return nullptr; }
 cJSON *StoreMemberRoleList(Store *, const char *, const char *) { return nullptr; }
 cJSON *StoreAtAllQuota(Store *, const char *) { return nullptr; }
+cJSON *StoreConversationList(Store *, const char *, int) { return nullptr; }
+cJSON *StoreMessageSearch(Store *, const char *, const char *, const char *, long long, long long, const char *, int) {
+    return nullptr;
+}
+cJSON *StoreMessageContext(Store *, const char *, const char *, int, int) { return nullptr; }
+cJSON *StoreContactSearch(Store *, const char *, int) { return nullptr; }
+cJSON *StoreGuildAnnouncement(Store *, const char *) { return nullptr; }
+cJSON *StoreRequestList(Store *, const char *, int) { return nullptr; }
 ActionResult RoomRemoveMember(const char *, const char *) { return {}; }
 ActionResult RoomSetAdmin(const char *, const char *, bool) { return {}; }
 void KeepaliveWakelockBegin() {}
