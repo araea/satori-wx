@@ -45,6 +45,7 @@ SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
 # ---- 路径与默认值 ---------------------------------------------------------
 DIR=${WXGUARD_DIR:-/data/adb/satori-wx}
 CONF=${WXGUARD_CONF:-$DIR/guard.conf}
+# shellcheck source=/dev/null
 [ -r "$CONF" ] && . "$CONF"
 
 PKG=${WXGUARD_PKG:-com.tencent.mm}
@@ -70,7 +71,7 @@ FRESH_MODE=${WXGUARD_FRESH_MODE:-ARMED}
 OEM=${WXGUARD_OEM:-0}
 PING_HOST=${WXGUARD_PING_HOST:-223.5.5.5}
 MAX_LOG_BYTES=${WXGUARD_MAX_LOG_BYTES:-2000000}
-# 系统 sleep：显式走外部二进制，别落到 mksh 的 sleep 内建上（内建在收到 TERM 后可能卡住）。
+# 启动与故障退避使用系统 sleep，常态分片在 shell 内等待。
 SLEEP=${WXGUARD_SLEEP:-/system/bin/sleep}
 
 CGROUP_APPS=${WXGUARD_CGROUP_APPS:-/sys/fs/cgroup/apps}
@@ -80,7 +81,8 @@ WATCHPID=$DIR/guard.thaw.pid
 LOG=$DIR/guard.log
 RESTARTS=$DIR/guard.restarts
 LOCKDIR=$DIR/guard.lock
-VERSION=1
+VERSION=2
+umask 077
 
 # ---- 基础工具 -------------------------------------------------------------
 log() {
@@ -94,20 +96,40 @@ log() {
     fi
 }
 
-nap() {  # 小睡分片，期间能及时看到 PAUSED
-    local left=${1:-1} step=5
-    [ "$left" -lt "$step" ] && step=$left
-    while [ "$left" -gt 0 ]; do
-        [ "$(cur_mode)" = "ARMED" ] || return 1
-        "$SLEEP" "$step" 2>/dev/null || return 1
-        fast_thaw
-        left=$((left - step))
-        [ "$left" -lt "$step" ] && [ "$left" -gt 0 ] && step=$left
-    done
-    return 0
+# mksh 在无数据的私有管道上等定时器，打开后即解除文件名。
+# 不支持 FIFO 或内建超时时保留系统 sleep，避免出错空转。
+prepare_wait() {
+    local pipe=$DIR/.timer.$$
+    [ -n "${KSH_VERSION:-}" ] && [ "$SLEEP" = /system/bin/sleep ] || return 0
+    mkfifo -m 600 "$pipe" 2>/dev/null || return 0
+    exec 8<> "$pipe"
+    rm -f "$pipe"
+    timer_ready=1
 }
 
-now() { date +%s; }
+wait_slice() {
+    local before=$SECONDS
+    if [ "${timer_ready:-0}" = 1 ]; then
+        read -r -t "$1" _ <&8 || :
+        [ $((SECONDS - before)) -ge $(($1 - 1)) ] && [ "$SECONDS" != "$before" ] && return 0
+        timer_ready=0
+    fi
+    "$SLEEP" "$1" 2>/dev/null
+}
+
+nap() {
+    local left=$1 step
+    while [ "$left" -gt 0 ]; do
+        step=5
+        [ "$left" -lt "$step" ] && step=$left
+        wait_slice "$step" || return 1
+        armed || return 1
+        fast_thaw
+        left=$((left - step))
+    done
+}
+
+now() { if [ -n "${EPOCHREALTIME:-}" ]; then echo "${EPOCHREALTIME%.*}"; else date +%s; fi; }
 is_num() { case "${1:-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 
 lock() {
@@ -128,16 +150,49 @@ mkdir -p "$DIR" 2>/dev/null
 chmod 0700 "$DIR" 2>/dev/null
 
 state_get() {
+    local key value
     [ -r "$STATE" ] || return 0
-    awk -F= -v k="$1" '$1 == k { v = $2 } END { print v }' "$STATE" 2>/dev/null
+    while IFS='=' read -r key value; do
+        if [ "$key" = "$1" ]; then echo "$value"; return 0; fi
+    done < "$STATE"
+    return 0
+}
+
+armed() {
+    local line
+    while IFS= read -r line; do
+        case $line in MODE=ARMED) return 0 ;; MODE=*) return 1 ;; esac
+    done < "$STATE"
+    return 1
 }
 
 state_set() {
+    local tmp="$STATE.$$.tmp" line
     [ -f "$STATE" ] || : > "$STATE"
-    local tmp="$STATE.tmp"
-    { grep -v "^$1=" "$STATE" 2>/dev/null; printf '%s=%s\n' "$1" "$2"; } > "$tmp" 2>/dev/null \
-        && mv "$tmp" "$STATE" 2>/dev/null
-    chmod 0600 "$STATE" 2>/dev/null
+    {
+        while IFS= read -r line; do
+            case "$line" in "$1="*) ;; *) echo "$line" ;; esac
+        done < "$STATE"
+        echo "$1=$2"
+    } > "$tmp" && mv -f "$tmp" "$STATE"
+}
+
+# 内存保留每次成功的时刻。首次上线、掉线和每五分钟才更新持久化快照。
+# 更新与用户暂停串行，避免旧的 ARMED 覆盖 PAUSED。
+note_online() {
+    local ts
+    if [ "$1" = true ]; then
+        ts=${EPOCHREALTIME:-}
+        ts=${ts%.*}
+        [ -n "$ts" ] || ts=$(now)
+        last_good=$ts
+        if [ "$ts" -ge "${last_saved:-0}" ] && [ $((ts - ${last_saved:-0})) -lt 300 ]; then return 0; fi
+    else
+        [ "${last_good:-0}" -gt 0 ] && [ "$last_good" != "${last_saved:-0}" ] || return 0
+    fi
+    lock
+    if armed && state_set LAST_ONLINE "$last_good"; then last_saved=$last_good; fi
+    unlock
 }
 
 state_init() {
@@ -161,8 +216,8 @@ state_init() {
     state_set LAST_ONLINE 0
 }
 
-num() { local v; v=$(state_get "$1"); is_num "$v" || v=0; printf '%s' "$v"; }
-cur_mode() { local m; m=$(state_get MODE); [ -z "$m" ] && m=PAUSED; printf '%s' "$m"; }
+num() { local v; v=$(state_get "$1"); is_num "$v" || v=0; echo "$v"; }
+cur_mode() { local m; m=$(state_get MODE); [ -z "$m" ] && m=PAUSED; echo "$m"; }
 
 set_mode() {  # set_mode ARMED|PAUSED <reason>
     state_set MODE "$1"
@@ -175,13 +230,22 @@ set_mode() {  # set_mode ARMED|PAUSED <reason>
     fi
 }
 
-daemon_pid() { [ -r "$PIDFILE" ] && cat "$PIDFILE" 2>/dev/null; }
-
-daemon_running() {
+daemon_pid() {
     local p
-    p=$(daemon_pid)
-    [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+    read -r p 2>/dev/null < "$PIDFILE" && is_num "$p" && [ "$p" -gt 1 ] && echo "$p"
 }
+
+# PID 在重启后可能被分给别的进程。只接受同一守护脚本的对应子命令。
+guard_process() {
+    local p=$1 cmd path action
+    is_num "$p" && [ "$p" -gt 1 ] || return 1
+    {
+        IFS= read -r -d '' cmd && IFS= read -r -d '' path && IFS= read -r -d '' action
+    } 2>/dev/null < "/proc/$p/cmdline" || return 1
+    [ "${cmd##*/}" = sh ] && [ "$path" = "$SELF" ] && [ "$action" = "$2" ]
+}
+
+daemon_running() { guard_process "$(daemon_pid)" run; }
 
 # ---- 微信进程与系统状态 ----------------------------------------------------
 wx_main_pids() { pgrep -f "^$PKG$" 2>/dev/null; }
@@ -200,22 +264,32 @@ device_online() {
 
 # 被冻住的判据：AOSP 按 pid 冻（pid_*/cgroup.freeze=1），ColorOS 的 OplusHansManager 按 uid 冻
 # （uid_*/cgroup.freeze=1）；wchan=do_freezer_trap 是最后一道旁证。
-wx_frozen() {  # wx_frozen <pid> <uid>
-    local pid=$1 uid=$2 d
-    case "$uid" in
-        ''|*[!0-9]*) : ;;
-        *)
-            if [ -r "$CGROUP_APPS/uid_$uid/cgroup.freeze" ] \
-                && [ "$(cat "$CGROUP_APPS/uid_$uid/cgroup.freeze" 2>/dev/null)" = "1" ]; then
-                return 0
-            fi
-            for d in "$CGROUP_APPS/uid_$uid"/pid_*; do
-                [ -r "$d/cgroup.freeze" ] || continue
-                [ "$(cat "$d/cgroup.freeze" 2>/dev/null)" = "1" ] && return 0
-            done
-            ;;
-    esac
-    [ -n "$pid" ] && [ "$(cat "/proc/$pid/wchan" 2>/dev/null)" = "do_freezer_trap" ]
+frozen_now() {
+    local uid=$1 v d
+    is_num "$uid" || return 1
+    for d in "$CGROUP_APPS/uid_$uid" "$CGROUP_APPS/uid_$uid"/pid_*; do
+        [ -r "$d/cgroup.freeze" ] || continue
+        read -r v 2>/dev/null < "$d/cgroup.freeze"
+        [ "$v" = 1 ] && return 0
+    done
+    return 1
+}
+
+wx_frozen() {
+    local v=""
+    frozen_now "$2" && return 0
+    [ -n "$1" ] || return 1
+    read -r v 2>/dev/null < "/proc/$1/wchan"
+    [ "$v" = do_freezer_trap ]
+}
+
+# 用完整的 argv[0] 复核进程，只有宿主更替才重查进程表与 UID。
+refresh_host() {
+    local name
+    if [ -n "${host_pid:-}" ] && IFS= read -r -d '' name 2>/dev/null < "/proc/$host_pid/cmdline" &&
+            [ "$name" = "$PKG" ] && [ -n "${host_uid:-}" ]; then return 0; fi
+    host_pid=$(wx_main_pids | head -1)
+    host_uid=$(wx_uid)
 }
 
 # 精确解冻：写 微信 自己的 freezer cgroup 置 0。不拉起、不重启、不动前台、不打断用户。
@@ -236,17 +310,14 @@ thaw_wx() {  # thaw_wx <uid> <为什么>
     return 0
 }
 
-# Heavy health/login checks retain their 30s cadence and restart budgets. Between them,
-# only inspect 微信's cgroup files every 5s: a 60s thaw cooldown exceeds ambient freshness.
+# 30 秒健康检查之间每 5 秒读一次 微信 的冻结状态。
 fast_thaw() {
-    local uid
-    [ "$(cur_mode)" = "ARMED" ] || return 0
+    local uid=${host_uid:-}
+    [ -n "$uid" ] || uid=$(wx_uid)
+    frozen_now "$uid" && armed || return 0
     [ $(( $(now) - ${last_thaw:-0} )) -ge "$THAW_COOLDOWN" ] || return 0
-    uid=$(wx_uid)
-    if wx_frozen "" "$uid"; then
-        last_thaw=$(now)
-        thaw_wx "$uid" "fast cgroup check"
-    fi
+    last_thaw=$(now)
+    thaw_wx "$uid" "fast cgroup check"
 }
 
 # ---- 冻结事件驱动的即时解冻 --------------------------------------------------
@@ -254,70 +325,74 @@ fast_thaw() {
 # 一次冻结最长要卡 5–10 秒：这段时间回环端口还能握手、却没人应答，客户端看到的就是
 # 「指令发出去很久才有回复」。cgroup.events 里 frozen 一变就有 inotify 事件（真机实测冻结后
 # 6ms 内到），所以直接监听它，事件一到就解冻，微信实际停摆只有几毫秒。轮询保留作兜底。
-frozen_now() {  # frozen_now <uid>：不 fork，直接读 freezer 文件
-    local uid=$1 v d
-    read -r v 2>/dev/null < "$CGROUP_APPS/uid_$uid/cgroup.freeze" && [ "$v" = "1" ] && return 0
-    for d in "$CGROUP_APPS/uid_$uid"/pid_*; do
-        read -r v 2>/dev/null < "$d/cgroup.freeze" && [ "$v" = "1" ] && return 0
-    done
-    return 1
-}
-
 thaw_now() {  # thaw_now <uid>：只把冻着的写回 0
     local uid=$1 v d
     read -r v 2>/dev/null < "$CGROUP_APPS/uid_$uid/cgroup.freeze" && [ "$v" = "1" ] \
-        && printf 0 2>/dev/null > "$CGROUP_APPS/uid_$uid/cgroup.freeze"
+        && echo 0 2>/dev/null > "$CGROUP_APPS/uid_$uid/cgroup.freeze"
     for d in "$CGROUP_APPS/uid_$uid"/pid_*; do
-        read -r v 2>/dev/null < "$d/cgroup.freeze" && [ "$v" = "1" ] && printf 0 2>/dev/null > "$d/cgroup.freeze"
+        read -r v 2>/dev/null < "$d/cgroup.freeze" && [ "$v" = "1" ] && echo 0 2>/dev/null > "$d/cgroup.freeze"
     done
     return 0
 }
 
-thaw_watch() {  # thaw_watch <watchdog-pid>：watchdog 一走它也走
-    local parent=$1 uid files f n=0 last_log=$SECONDS win=$SECONDS burst=0
+# 监听独立于可能被 HTTP 阻塞的主循环。只在 cgroup 列表变化或监听进程退出时换订阅。
+thaw_watch() {
+    local parent=$1 uid files f current='' listener='' pipe=$DIR/.events.$$
+    local n=0 last_log=$SECONDS win=$SECONDS burst=0 refresh=0
+    command -v inotifyd >/dev/null || return 1
+    mkfifo -m 600 "$pipe" || return 1
+    exec 7<> "$pipe"
+    rm -f "$pipe"
+    trap 'exit 0' TERM INT HUP
+    trap '[ -z "$listener" ] || kill "$listener" 2>/dev/null' EXIT
+    uid=$(wx_uid)
     while kill -0 "$parent" 2>/dev/null; do
-        uid=$(wx_uid)
+        [ -n "$uid" ] && [ -d "$CGROUP_APPS/uid_$uid" ] || uid=$(wx_uid)
         files=""
-        if [ -n "$uid" ]; then
+        if is_num "$uid"; then
             for f in "$CGROUP_APPS/uid_$uid/cgroup.events" "$CGROUP_APPS/uid_$uid"/pid_*/cgroup.events; do
                 [ -r "$f" ] && files="$files $f:c"
             done
         fi
-        if [ -z "$files" ]; then "$SLEEP" 5 2>/dev/null; continue; fi
-        # 60 秒换一轮：微信重启后会长出新的 pid_* cgroup，要重新列一遍。
-        timeout 60 inotifyd - $files 2>/dev/null | while read -r _; do
+        if [ "$files" != "$current" ] || [ -z "$listener" ] || ! kill -0 "$listener" 2>/dev/null; then
+            if [ -n "$listener" ]; then
+                kill "$listener" 2>/dev/null
+                wait "$listener" 2>/dev/null
+                listener=''
+            fi
+            if [ -z "$files" ]; then "$SLEEP" 5; continue; fi
+            inotifyd - $files >&7 7>&- 2>/dev/null &
+            listener=$!
+            current=$files
+        fi
+        refresh=$((SECONDS + 30))
+        while [ "$SECONDS" -lt "$refresh" ] && read -r -t 30 _ <&7; do
+            kill -0 "$parent" 2>/dev/null || return 0
             frozen_now "$uid" || continue
             thaw_now "$uid"
             n=$((n + 1)); burst=$((burst + 1))
-            # Hans 若立刻又冻回来就别互相空转：10 秒内超过 30 次就每次停 1 秒。
             if [ $((SECONDS - win)) -ge 10 ]; then win=$SECONDS; burst=1; fi
             [ "$burst" -gt 30 ] && "$SLEEP" 1 2>/dev/null
             if [ $((SECONDS - last_log)) -ge 30 ]; then
                 log "thaw: 事件驱动解冻 ${n} 次"
                 last_log=$SECONDS; n=0
             fi
-            kill -0 "$parent" 2>/dev/null || break
         done
-        kill -0 "$parent" 2>/dev/null || break
-        "$SLEEP" 1 2>/dev/null
     done
 }
 
 thaw_watch_running() {
     local w
-    w=$(cat "$WATCHPID" 2>/dev/null)
-    [ -n "$w" ] && kill -0 "$w" 2>/dev/null
+    read -r w 2>/dev/null < "$WATCHPID" || return 1
+    guard_process "$w" thaw-watch
 }
 
 stop_thaw_watch() {
     local w
-    w=$(cat "$WATCHPID" 2>/dev/null)
-    [ -n "$w" ] || return 0
-    # 它是自己会话的组长，但 timeout 会把 inotifyd 挪进自己的进程组：按命令行把 inotifyd 也收掉。
-    kill -TERM -- "-$w" 2>/dev/null
-    pkill -P "$w" 2>/dev/null
-    kill "$w" 2>/dev/null
-    pkill -f "^inotifyd - $CGROUP_APPS/uid_" 2>/dev/null
+    read -r w 2>/dev/null < "$WATCHPID" || return 1
+    guard_process "$w" thaw-watch || return 0
+    # 只收本次 setsid 创建的进程组，不按名字清理其他监听者。
+    kill -TERM -- "-$w" 2>/dev/null || kill "$w" 2>/dev/null
     rm -f "$WATCHPID" 2>/dev/null
 }
 
@@ -333,22 +408,24 @@ start_thaw_watch() {  # start_thaw_watch <watchdog-pid>
 CONFIG=${WXGUARD_CONFIG:-/data/adb/modules/satori_wx/satori-wx.conf}
 refresh_credentials() {
     [ -r "$CONFIG" ] || return 0
-    local p t
-    p=$(sed -n 's/^port=//p' "$CONFIG" 2>/dev/null | head -1)
-    t=$(sed -n 's/^token=//p' "$CONFIG" 2>/dev/null | head -1)
-    case "$p" in ''|*[!0-9]*) ;; *) PORT=$p ;; esac
-    [ -n "$t" ] && TOKEN=$t
+    local key value
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+        case $key in
+            port) is_num "$value" && PORT=$value ;;
+            token) [ -n "$value" ] && TOKEN=$value ;;
+        esac
+    done < "$CONFIG"
     return 0
 }
 meta() {
     [ -n "$TOKEN" ] || return 0
-    curl -s --max-time 6 --noproxy '*' -X POST "http://127.0.0.1:$PORT/v1/meta" \
+    curl -fsS --max-time 6 --noproxy '*' -X POST "http://127.0.0.1:$PORT/v1/meta" \
         -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}' 2>/dev/null
 }
 wx_online() {
     local body
     body=$(meta)
-    [ -n "$body" ] && printf '%s' "$body" | grep -q '"status":1'
+    case "$body" in *'"status":1,'*|*'"status":1}'*) return 0 ;; *) return 1 ;; esac
 }
 
 # ---- 系统配置应用 ---------------------------------------------------------
@@ -455,6 +532,8 @@ can_restart() {
 # ---- 拉起 / 暂停 ----------------------------------------------------------
 start_wx() {  # start_wx <原因> [force]
     local why=$1 force=${2:-}
+    armed || return 0
+    if [ "$RESPECT_FORCE_STOP" = 1 ] && wx_user_stopped; then do_pause user-force-stop; return; fi
     if [ "$force" = "force" ]; then
         log "restart: $why（强停后拉起）"
         am force-stop "$PKG" >/dev/null 2>&1
@@ -462,10 +541,14 @@ start_wx() {  # start_wx <原因> [force]
     else
         log "restart: $why"
     fi
+    armed || return 0
     monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+    lock
     record_restart
     state_set LAST_RESTART "$(now)"
     state_set CONSEC_FAIL "$(( $(num CONSEC_FAIL) + 1 ))"
+    need_reset=1
+    unlock
     "$SLEEP" 8 2>/dev/null
     if [ -z "$(wx_main_pids)" ]; then
         log "restart: 拉起 8 秒后还没看到主进程，交给下一轮判据"
@@ -482,10 +565,10 @@ do_pause() {  # do_pause <reason>
     p=$(daemon_pid)
     unlock
     log "pause: 转入 PAUSED（原因：$1）"
-    if [ -n "$p" ] && [ "$p" != "$$" ] && kill -0 "$p" 2>/dev/null; then
+    if [ "$p" != "$$" ] && guard_process "$p" run; then
         kill "$p" 2>/dev/null
         "$SLEEP" 2 2>/dev/null
-        kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
+        guard_process "$p" run && kill -9 "$p" 2>/dev/null
     fi
     [ "$p" != "$$" ] && rm -f "$PIDFILE" 2>/dev/null
     return 0
@@ -499,6 +582,7 @@ run() {
         log "watchdog: 已在运行 pid=$(daemon_pid)，本次不重复启动"
         return 0
     fi
+    if ! armed; then unlock; return 0; fi
     echo $$ > "$PIDFILE"
     chmod 0600 "$PIDFILE" 2>/dev/null
     unlock
@@ -508,9 +592,11 @@ run() {
     unresponsive=0
     offline=0
     last_thaw=0
-    start_thaw_watch $$
+    need_reset=$(num CONSEC_FAIL)
+    prepare_wait
     while :; do
-        [ "$(cur_mode)" = "ARMED" ] || { log "watchdog: MODE=$(cur_mode)，退出"; break; }
+        armed || { log "watchdog: MODE=$(cur_mode)，退出"; break; }
+        thaw_watch_running || start_thaw_watch $$
         tick
         nap "$INTERVAL" || break
     done
@@ -520,17 +606,20 @@ run() {
 }
 
 tick() {
-    local pids pid uid hz online lr lo
-    pids=$(wx_main_pids)
+    local pid uid hz online_flag lr lo
+    refresh_host
+    pid=$host_pid
+    uid=$host_uid
 
     # 用户在系统设置里强停：默认尊重并转入 PAUSED，绝不跟用户抢。
-    if [ "$RESPECT_FORCE_STOP" = "1" ] && wx_user_stopped; then
+    if [ -z "$pid" ] && [ "$RESPECT_FORCE_STOP" = "1" ] && wx_user_stopped; then
         do_pause "user-force-stop"
         return
     fi
 
     # 1) 进程不在 —— 崩溃或被系统回收
-    if [ -z "$pids" ]; then
+    if [ -z "$pid" ]; then
+        note_online false
         unresponsive=0
         offline=0
         lr=$(last_restart)
@@ -555,16 +644,28 @@ tick() {
         return
     fi
 
-    pid=$(printf '%s\n' "$pids" | head -1)
-    uid=$(wx_uid)
-
-    # 2) Don't spend the HTTP timeout waiting on a process we already know is frozen.
+    # 2) 先解冻再探测，避免白等 HTTP 超时。
     fast_thaw
     refresh_credentials
+    if [ -z "$TOKEN" ] || ! command -v curl >/dev/null; then
+        [ "${probe_missing:-0}" = 1 ] || log "skip: 缺少 curl 或模块配置，不据此重启"
+        probe_missing=1
+        return
+    fi
+    probe_missing=0
     hz=$(meta)
+    if [ "$?" = 22 ]; then
+        # HTTP 能应答但拒绝配置时重启宿主无益。
+        [ "${probe_rejected:-0}" = 1 ] || log "skip: /v1/meta 被拒绝，请检查模块配置"
+        probe_rejected=1
+        unresponsive=0 offline=0
+        note_online false
+        return
+    fi
+    probe_rejected=0
     online_flag=false
-    [ -n "$hz" ] && printf '%s' "$hz" | grep -q '"status":1' && online_flag=true
-    [ "$online_flag" = "true" ] && state_set LAST_ONLINE "$(now)"
+    case "$hz" in *'"status":1,'*|*'"status":1}'*) online_flag=true ;; esac
+    note_online "$online_flag"
 
     # 3) 进程在但被冻住：只解冻，不因为冻结就强杀重启；同一冷却期内不重复写。
     if wx_frozen "$pid" "$uid"; then
@@ -576,10 +677,11 @@ tick() {
     fi
 
     # 4) 稳定够久：重置连续失败与退避
-    lr=$(last_restart)
-    if [ "$lr" -gt 0 ] && [ $(( $(now) - lr )) -gt "$STABLE_WINDOW" ] \
-            && [ "$(num CONSEC_FAIL)" != "0" ]; then
-        state_set CONSEC_FAIL 0
+    if [ "${need_reset:-0}" -gt 0 ] && lr=$(last_restart) && [ "$lr" -gt 0 ] &&
+            [ $(( $(now) - lr )) -gt "$STABLE_WINDOW" ] && [ "$online_flag" = true ]; then
+        lock
+        state_set CONSEC_FAIL 0 && need_reset=0
+        unlock
         log "recover: 已稳定运行超过 ${STABLE_WINDOW}s，重置连续失败与退避"
     fi
 
@@ -654,6 +756,7 @@ print_status_json() {
     restarts=$(restart_history | grep -c . 2>/dev/null | tr -d ' '); is_num "$restarts" || restarts=0
     backoff=$(compute_backoff)
     lr=$(last_restart); lo=$(num LAST_ONLINE)
+    [ "$online" = true ] && lo=$(now)
     printf '{"mode":"%s","version":%s,"running":%s,"pid":%s,"since":%s,"reason":"%s",' \
         "$mode" "$VERSION" "$running" "${p:-0}" "$since" "$(sanitize "$reason")"
     printf '"wx_alive":%s,"wx_pid":%s,"wx_frozen":%s,"online":%s,' \
@@ -676,7 +779,7 @@ print_status() {
     restarts=$(restart_history | grep -c . 2>/dev/null | tr -d ' '); is_num "$restarts" || restarts=0
     backoff=$(compute_backoff); lr=$(last_restart)
     dead=""
-    if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then dead=" 已死"; fi
+    if [ -n "$p" ] && ! daemon_running; then dead=" 已死"; fi
     echo "wxguard: $mode  (daemon pid ${p:-none}${dead})"
     echo "  原因      $(state_get REASON)  ·  自 epoch $(num SINCE)"
     echo "  累计      ARMED $(num ARMS) 次 / PAUSED $(num PAUSES) 次"
@@ -750,6 +853,8 @@ cmd_boot() {
     while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$n" -lt 120 ]; do
         "$SLEEP" 5 2>/dev/null; n=$((n + 1))
     done
+    # 等首次解锁。加密目录未挂载时启动宿主只会消耗重试预算。
+    while [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = false ]; do "$SLEEP" 10; done
     "$SLEEP" 15 2>/dev/null
     state_init
     m=$(cur_mode)
