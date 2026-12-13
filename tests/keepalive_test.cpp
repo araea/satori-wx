@@ -94,8 +94,9 @@ void TestRender() {
     satori::KeepaliveView view;
 
     // What the resident notification says. The collapsed row is the title plus one line; the
-    // expanded body repeats that line, then says when the service came up and what is wrong with
-    // sending, if anything. It never repeats the title and says nothing about the wake lock.
+    // expanded body adds the account, repeats that line, then says when the service came up and
+    // what is wrong with sending, if anything. It never repeats the title and says nothing about
+    // the wake lock: there is no button or switch to explain.
     in.serving_since_ms = 0;
     satori::KeepaliveRender(in, &view);
     Check(!strcmp(view.title, "知言 · 运行中"), "notification: title while serving");
@@ -104,12 +105,13 @@ void TestRender() {
     Check(!strcmp(view.big, view.text) && !view.timer, "notification: with no start time the body is just the line");
 
     in.clients = 3;
+    in.account = "微信 wxid_abc (Nick)";
     in.serving_since_ms = in.now_ms - (2 * 3600 + 5 * 60) * 1000LL; // earlier today, 06:48 UTC
     satori::KeepaliveRender(in, &view);
     Check(strstr(view.text, "已连接 3 个客户端") != nullptr, "notification: client count in the line");
     Check(!strstr(view.big, "运行中"), "notification: body has not the state again");
-    Check(strstr(view.big, view.text) == view.big && strstr(view.big, "\n上线于 06:48") != nullptr,
-          "notification: body is the line, then when it came up");
+    Check(strstr(view.big, "微信 wxid_abc (Nick)\n") == view.big && strstr(view.big, "\n上线于 06:48") != nullptr,
+          "notification: body is the account, the line, then when it came up");
     Check(view.timer, "notification: the system chronometer shows the uptime");
     Check(!strstr(view.big, "已在线"), "notification: no hand-rolled uptime text left to redraw");
     Check(!strstr(view.big, "唤醒锁") && !strstr(view.big, "CPU") && !strstr(view.big, "Wi-Fi"),
@@ -142,8 +144,8 @@ void TestRender() {
 }
 
 void TestStatusShape() {
-    // Defaults: nothing posted, no holds, no clients, no login. The user toggle is on: the locks
-    // themselves cannot be held here (no JVM), only wanted.
+    // Defaults: nothing posted, no clients, no login. The wake lock is wanted automatically; the
+    // locks themselves cannot be held here (no JVM).
     cJSON *status;
     const cJSON *keep = Block(&status);
     Check(keep && cJSON_IsObject(keep), "keepalive block exists");
@@ -154,8 +156,6 @@ void TestStatusShape() {
     CheckBool(keep, "wakelock_held", false);
     CheckBool(keep, "cpu_held", false);
     CheckBool(keep, "wifi_held", false);
-    CheckBool(keep, "sustain_wifi", false);
-    CheckNumber(keep, "auto", 0);
     CheckNumber(keep, "clients", 0);
     CheckNumber(keep, "uptime_ms", 0);
     CheckNumber(keep, "wakes", 0);
@@ -288,32 +288,22 @@ void TestKeeper() {
               first.st_mtim.tv_nsec == second.st_mtim.tv_nsec,
           "state file: an unchanged document is not rewritten");
 
-    // The user's wake-lock choice is part of the view; flipping it wakes the keeper and is published.
-    bool held = true;
-    satori::KeepaliveWakelock(0, &held);
-    Check(!held, "wake lock: switched off");
+    // The wake lock is automatic: there is no manual switch to flip. Turning the module off is
+    // the one way to release it, and the state file follows.
+    doc = WaitState(state, 2000, [](const cJSON *d) {
+        const cJSON *keep = Field(d, "keepalive");
+        return keep && cJSON_IsTrue(Field(keep, "wakelock"));
+    });
+    Check(doc != nullptr, "state file: the wake lock is wanted while the module is on");
+    cJSON_Delete(doc);
+    satori::KeepaliveSetEnabled(false);
     doc = WaitState(state, 2000, [](const cJSON *d) {
         const cJSON *keep = Field(d, "keepalive");
         return keep && cJSON_IsFalse(Field(keep, "wakelock"));
     });
-    Check(doc != nullptr, "state file: carries the wake-lock intent");
+    Check(doc != nullptr, "state file: switching the module off releases the wake lock");
     cJSON_Delete(doc);
-    satori::KeepaliveWakelock(1, &held);
-    Check(held, "wake lock: switched back on");
-
-    // The automatic hold is ref-counted and symmetric even with no JVM attached.
-    satori::KeepaliveWakelockBegin();
-    satori::KeepaliveWakelockBegin();
-    cJSON *status;
-    CheckNumber(Block(&status), "auto", 2);
-    cJSON_Delete(status);
-    satori::KeepaliveWakelockEnd();
-    CheckNumber(Block(&status), "auto", 1);
-    cJSON_Delete(status);
-    satori::KeepaliveWakelockEnd();
-    satori::KeepaliveWakelockEnd(); // an unmatched end must not underflow
-    CheckNumber(Block(&status), "auto", 0);
-    cJSON_Delete(status);
+    satori::KeepaliveSetEnabled(true);
 
     // The document builder: the timestamp is the caller's to add, so the keeper can compare without it.
     char *plain = satori::KeepaliveStateJson(-1);

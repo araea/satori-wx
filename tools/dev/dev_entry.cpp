@@ -244,7 +244,6 @@ void *Boot(void *) {
     satori::DiscoverInit(vm, kDataDir);
     // The keeper under test, kept apart from the pinned module's (own notification id, channel,
     // wake-lock tag and state file): the instance number is the dev generation's port offset.
-    satori::SetWakelockProvider(satori::KeepaliveWakelock);
     satori::KeepaliveStart(vm, g_config, kDataDir, g_config.port - 5600);
     g_bus = satori::CreateBus();
     if (!g_bus) return nullptr;

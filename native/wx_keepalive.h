@@ -8,13 +8,12 @@
 // public Android framework APIs through JNI: no dex is loaded, no class is defined at
 // runtime and no ArtMethod is touched. Four things are provided:
 //
-//   * a resident status notification (low importance, ongoing) whose tap opens WeChat and
-//     whose action button toggles a wake lock; the uptime on it is the system's own chronometer,
-//     so nothing redraws it;
-//   * a partial CPU wake lock plus a best-effort high-performance Wi-Fi lock, toggled by the
-//     notification button or by POST /v1/internal/wakelock; the module also takes a ref-counted
-//     hold around outbound work and sustains the Wi-Fi lock while a Satori client is attached,
-//     mirroring satori-qq's WakeLockCtl;
+//   * a resident status notification (low importance, silent, ongoing) whose tap opens WeChat;
+//     the uptime on it is the system's own chronometer, so nothing redraws it. It carries no
+//     action button: the wake lock is not a user decision;
+//   * a partial CPU wake lock plus a best-effort high-performance Wi-Fi lock, held automatically
+//     for as long as the module is enabled and released when it is switched off. This mirrors
+//     satori-qq's WakeLockCtl; there is no manual toggle on either side;
 //   * a periodic restart of WeChat's own core service, which keeps the main process at
 //     SERVICE_ADJ instead of CACHED so the system freezer leaves it alone;
 //   * the published state file (`files/.svc/state.json` in WeChat's data directory): the
@@ -23,11 +22,11 @@
 //
 // None of it polls. One thread sleeps on a condition variable and wakes for three reasons only:
 // something it shows changed (the producers call NotifyStateChanged(), see protocol.h), the ten
-// minute heartbeat (core-service restart, and a check that the notification and the channel are
-// still there), or a deadline of its own (a send probe retry; an automatic hold expiring).
+// minute heartbeat (core-service restart), or a deadline of its own (a five-second check that the
+// notification and its channel are still there; a send probe retry).
 //
-// The notification has no action button: the wake lock is switched from the module page in the
-// root manager (webroot/ → ctl.sh → POST /v1/internal/wakelock).
+// The notification has no action button and the wake lock has no manual switch: turning the
+// module off is the one way to let go of it.
 namespace satori {
 struct Config;
 
@@ -41,12 +40,6 @@ void KeepaliveStart(void *vm, const Config &config, const char *data_dir, int in
 // restart and publishes an "enabled":false state file. true resumes all of it on a later pass.
 void KeepaliveSetEnabled(bool enabled);
 bool KeepaliveEnabled();
-void KeepaliveWakelock(int action, bool *held); // action: 0=off, 1=on, 2=toggle
-// Ref-counted automatic hold for the duration of one outbound mutation. A wedged send cannot
-// keep the CPU awake longer than the safety timeout; nested calls share one underlying lock.
-// Unlike KeepaliveWakelock() this never redraws the notification (the user intent is unchanged).
-void KeepaliveWakelockBegin();
-void KeepaliveWakelockEnd();
 // Adds the "keepalive" block to /v1/internal/status and /v1/internal/capabilities. Reads cached
 // values only (no JNI), so it is cheap on the server thread; it also asks the keeper, at most every
 // 30 seconds, to verify that the notification is still posted.
@@ -54,9 +47,10 @@ void KeepaliveStatus(cJSON *object);
 
 // What the notification shows is a pure function of these.
 struct KeepaliveInputs {
-    bool online;    // at least one login is online
-    bool listening; // the loopback listener is bound
-    int clients;    // attached /v1/events WebSocket clients
+    bool online;         // at least one login is online
+    const char *account; // "微信 wxid (nick)" when a login is online, otherwise null/empty
+    bool listening;      // the loopback listener is bound
+    int clients;         // attached /v1/events WebSocket clients
     unsigned port;
     int send_state;             // SendState (wx_send.h)
     long long serving_since_ms; // wall clock when online && listening became true; 0 when it is not
@@ -65,7 +59,7 @@ struct KeepaliveInputs {
 struct KeepaliveView {
     char title[96];
     char text[160]; // the collapsed row, under the title
-    char big[320];  // the expanded body: `text`, when the service came up, and anything wrong with sending
+    char big[512];  // the expanded body: the account, `text`, when the service came up, and anything wrong
     int color;      // accent color (ARGB)
     bool timer;     // show the system chronometer (uptime) counting from serving_since_ms
 };

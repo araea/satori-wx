@@ -189,10 +189,6 @@ async function setEnabled(on) {
   await act(['set-enabled', on ? '1' : '0'], '没能写入模块开关', on ? '模块已开启' : '模块已关闭');
 }
 
-async function setWakelock(on) {
-  await act(['wakelock', on ? 'on' : 'off'], '服务没有响应', on ? '唤醒锁已获取' : '唤醒锁已释放');
-}
-
 // ---------------------------------------------------------------- 结论
 
 function heroLine() {
@@ -346,7 +342,7 @@ function diagnostics() {
     disabled: '微信通知权限关闭', 'channel-blocked': '知言通知渠道关闭',
     'channel-unavailable': '知言通知渠道不可用', pending: '等待系统显示常驻通知',
   }[keep?.notify] || '常驻通知未发布');
-  const keepalive = !keep ? '—' : `${notice} · 唤醒锁${keep.wakelock ? '开启' : '关闭'}`
+  const keepalive = !keep ? '—' : `${notice} · 唤醒锁${keep.wakelock ? '自动持有' : '已释放'}`
     + ('cpu_held' in keep ? `（CPU ${keep.cpu_held ? '持有' : '释放'} · Wi-Fi ${keep.wifi_held ? '持有' : '释放'}）` : '');
   const changed = p?.changed_at;
   return [
@@ -403,7 +399,6 @@ let formBase = { port: '', token: '' };
 
 const moduleSwitch = switchItem({ icon: 'power', title: '模块开关', onChange: setEnabled });
 const guardSwitch = switchItem({ icon: 'shield', title: '保活看守', onChange: setGuard });
-const wakeSwitch = switchItem({ icon: 'bolt', title: '唤醒锁', onChange: setWakelock });
 const openRow = item({ icon: 'open', title: '打开微信', sub: '服务随微信主进程运行', onClick: openWeChat });
 const restartRow = item({ icon: 'restart', title: '重新启动微信', sub: '让新设置生效；客户端会短暂断开', onClick: restartWeChat });
 const bgRow = item({ icon: 'settings', title: '后台运行设置', sub: '打开微信的应用详情，允许它后台运行，减少被系统冻结', onClick: wechatSettings });
@@ -431,8 +426,8 @@ document.body.append(
         button('生成新令牌', 'tonal', () => { tokenField.value = newToken(); validate(); snack('已生成新令牌。保存并重启微信后，客户端也要换成它。'); }, 'key'))),
     appliedText,
     section('模块'), group(moduleSwitch),
-    section('微信'), group(openRow, restartRow, guardSwitch, wakeSwitch, bgRow),
-    note('保活看守在 root 侧运行：微信被系统冻结时立刻解冻，微信退出了就拉起。唤醒锁由模块在微信里持有，耗电会增加。'),
+    section('微信'), group(openRow, restartRow, guardSwitch, bgRow),
+    note('保活看守在 root 侧运行：微信被系统冻结时立刻解冻，微信退出了就拉起。常驻通知与 CPU / Wi-Fi 唤醒锁由模块自动管理：模块开启时自动发布与持有，关闭模块时一起撤销，不需要手动点按。'),
     section('更新'), up.list,
     note('更新来自 GitHub 发布页，下载后校验 sha256，再由 root 管理器安装。模块更新需要重启手机才会生效。'),
     section('诊断'), diag.el,
@@ -512,9 +507,6 @@ function render() {
   const guardOn = !!d?.guard && !guardPaused();
   guardSwitch.checked(guardOn).disabled(off || !d.guard || !d.enabled)
     .sub(!d?.guard ? '没有找到保活看守' : guardPaused() ? '已暂停：微信退到后台会被系统冻结，服务随之暂停' : '微信被系统冻结后立即解冻，微信退出了就拉起');
-  const keep = serving() ? S.status.keepalive : null;
-  wakeSwitch.checked(!!keep?.wakelock).disabled(!keep)
-    .sub(!keep ? '服务就绪后可以切换' : keep.wakelock ? '持有中：息屏时 CPU 与 Wi-Fi 保持唤醒' : '已释放：息屏后可能延迟收发');
   openRow.disabled(!S.installed);
   restartRow.disabled(!S.installed || !d?.enabled || S.restarting);
   diag.set(diagnostics());

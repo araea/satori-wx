@@ -53,7 +53,6 @@ constexpr int kClients = 32;
 constexpr int64_t kRequestMs = 10000, kHeartbeatMs = 30000, kStreamMs = 20000;
 // Registered by the module; null in tests and standalone tools.
 StatusProvider g_status_provider = nullptr;
-WakelockProvider g_wakelock_provider = nullptr;
 PatProvider g_pat_provider = nullptr;
 MediaResolver g_media_resolver = nullptr;
 // Buffers are heap-allocated per connection and freed on Drop: eight fixed 60 KiB structs sat
@@ -1160,25 +1159,6 @@ void ServeCapabilities(Exchange &x) {
     }
     ReplyOwned(x.c, result);
 }
-void ServeWakelock(Exchange &x) {
-    const cJSON *on = cJSON_GetObjectItemCaseSensitive(x.body, "on");
-    const cJSON *toggle = cJSON_GetObjectItemCaseSensitive(x.body, "toggle");
-    if (!g_wakelock_provider) {
-        Reply(x.c, 501, "Not Implemented", ERROR_BODY("backend_not_implemented", "backend not implemented"));
-    } else if (cJSON_IsBool(on) || (cJSON_IsBool(toggle) && toggle->valueint)) {
-        const int action = cJSON_IsBool(on) ? (on->valueint ? 1 : 0) : 2;
-        bool held = false;
-        g_wakelock_provider(action, &held);
-        cJSON *result = cJSON_CreateObject();
-        if (result) {
-            cJSON_AddBoolToObject(result, "on", held);
-            cJSON_AddBoolToObject(result, "held", held);
-        }
-        ReplyOwned(x.c, result);
-    } else {
-        Bad(x.c);
-    }
-}
 // WeChat's "拍一戳". Not a Satori method: an internal extra on the same account rules as the rpc
 // methods (token + login headers), handled by the module's provider.
 void ServePat(Exchange &x) {
@@ -1289,14 +1269,12 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
     const bool capabilities = !strcmp(path, "/v1/internal/capabilities");
     const bool webhook_create = !strcmp(path, "/v1/meta/webhook.create");
     const bool webhook_delete = !strcmp(path, "/v1/meta/webhook.delete");
-    const bool wakelock = !strcmp(path, "/v1/internal/wakelock");
     const bool pat = !strcmp(path, "/v1/internal/pat");
     const bool stealth = !strcmp(path, "/v1/internal/stealth");
     const Method *rpc = !strncmp(path, "/v1/", 4) ? FindMethod(path + 4) : nullptr;
     if (!rpc && !strncmp(path, "/v1/", 4)) rpc = FindInternalMethod(path + 4);
     if (!rpc && !strcmp(path + 4, kAtAllQuota.name)) rpc = &kAtAllQuota;
-    if (!meta && !status && !capabilities && !webhook_create && !webhook_delete && !wakelock && !pat && !stealth &&
-        !rpc) {
+    if (!meta && !status && !capabilities && !webhook_create && !webhook_delete && !pat && !stealth && !rpc) {
         Reply(c, 404, "Not Found", ERROR_BODY("not_found", "unknown API route"));
         return;
     }
@@ -1343,8 +1321,6 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
         ServeStatus(x);
     else if (capabilities)
         ServeCapabilities(x);
-    else if (wakelock)
-        ServeWakelock(x);
     else if (pat)
         ServePat(x);
     else if (stealth) {
@@ -1405,7 +1381,6 @@ void Http(Client &c, const Config &config, Hub *hub, const Backend *backend, Web
 } // namespace
 
 void SetStatusProvider(StatusProvider provider) { g_status_provider = provider; }
-void SetWakelockProvider(WakelockProvider provider) { g_wakelock_provider = provider; }
 void SetPatProvider(PatProvider provider) { g_pat_provider = provider; }
 void SetTempDir(const char *dir) { TempStoreSetDir(dir); }
 void SetMediaResolver(MediaResolver resolver) { g_media_resolver = resolver; }

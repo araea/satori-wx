@@ -5,7 +5,6 @@
 #   ctl.sh write-conf <base64>    原子写入 satori-wx.conf（有待生效的模块更新时一并写入）
 #   ctl.sh set-enabled 0|1        模块主开关；关闭时暂停看守，重新开启时恢复关闭前的看守
 #   ctl.sh guard start|stop       保活看守
-#   ctl.sh wakelock on|off        切换模块持有的 CPU / Wi-Fi 唤醒锁
 #   ctl.sh open | restart | app-settings    打开微信 / 重新启动微信 / 微信的应用详情
 #   ctl.sh update-check | update-install <url> <sha256> | reboot
 #   ctl.sh purge                  清掉微信目录里属于模块的东西（卸载模块前用）
@@ -163,13 +162,6 @@ stealth() {
     return 0
 }
 
-wakelock() {
-    case $1 in on) v=true ;; off) v=false ;; *) echo "error=参数须为 on 或 off"; return 2 ;; esac
-    out=$(api internal/wakelock "{\"on\":$v}")
-    [ "$(printf '%s' "$out" | tail -n 1)" = 200 ] || { echo "error=服务没有响应"; return 1; }
-    printf '%s' "$out" | sed '$d' | grep -q '"on":true' && echo on=1 || echo on=0
-}
-
 open_app() {
     am start --user 0 -n $PKG/.ui.LauncherUI >/dev/null 2>&1 \
         || monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
@@ -220,7 +212,6 @@ case $1 in
     write-conf) write_conf "$2" ;;
     set-enabled) set_enabled "$2" ;;
     guard) case $2 in start|stop) guard "$2" >/dev/null 2>&1 && echo ok=1 ;; *) exit 2 ;; esac ;;
-    wakelock) wakelock "$2" ;;
     stealth) stealth ;;
     open) open_app ;;
     # 配置只在微信主进程启动时读取：结束并重新打开是让新设置生效的唯一办法。
@@ -230,5 +221,5 @@ case $1 in
     update-install) update_install "$2" "$3" ;;
     reboot) svc power reboot 2>/dev/null || reboot ;;
     purge) purge ;;
-    *) echo "usage: ctl.sh probe|write-conf|set-enabled|guard|wakelock|stealth|open|restart|app-settings|update-check|update-install|purge|reboot" >&2; exit 2 ;;
+    *) echo "usage: ctl.sh probe|write-conf|set-enabled|guard|stealth|open|restart|app-settings|update-check|update-install|purge|reboot" >&2; exit 2 ;;
 esac

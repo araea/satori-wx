@@ -9,7 +9,7 @@
 - Android 8.0+，`arm64-v8a`。适配微信 `com.tencent.mm` **8.0.80（3220）**，仅 Android 主用户的微信主进程，不支持 QQ 或应用分身。
 - 按 [Zygisk Next 官方说明](https://github.com/Dr-TSNG/ZygiskNext) 安装并启用 Zygisk Next；若使用 Magisk，关闭内置 Zygisk。若启用了 Zygisk Next 的强制排除策略，请确保该策略允许微信加载应用模块。
 
-从 [GitHub Releases](https://github.com/araea/satori-wx/releases) 下载模块 ZIP，在 root 管理器中刷入并重启。打开微信登录；在支持模块 WebUI 的管理器中，从模块列表打开「知言」，确认总开关已开启并查看连接状态。总开关关闭时，本地端口和常驻通知都会停止。若服务在线但没有常驻通知，请检查系统设置里微信的通知权限与「知言服务状态」渠道。无需单独安装知言 APK。
+从 [GitHub Releases](https://github.com/araea/satori-wx/releases) 下载模块 ZIP，在 root 管理器中刷入并重启。打开微信登录；在支持模块 WebUI 的管理器中，从模块列表打开「知言」，确认总开关已开启并查看连接状态。总开关关闭时，本地端口、常驻通知和唤醒锁都会停止。常驻通知与 CPU / Wi-Fi 唤醒锁不需要设置：模块开启时自动显示状态并持有，关闭模块时一起撤销；通知上没有操作按钮。若服务在线但没有常驻通知，请检查系统设置里微信的通知权限与「知言服务状态」渠道。无需单独安装知言 APK。
 
 安装器生成 256 位随机 token，写在 `/data/adb/modules/satori_wx/satori-wx.conf`：
 
@@ -43,7 +43,6 @@ HTTP 请求带 `Authorization: Bearer <token>`。账号类接口另带 `Satori-P
 | `GET /v1/proxy/{url}` | 资源回读：`internal:` 链接按登录号解析；未登记的 http(s) 前缀返回 403 |
 | `POST /v1/{resource}.{method}` | 标准方法分发 |
 | `POST /v1/internal/status` | 版本、native 状态、`send`（ready / waiting / incompatible）与 `keepalive` |
-| `POST /v1/internal/wakelock` | CPU / Wi-Fi 唤醒锁：`{"on":true\|false}` 或 `{"toggle":true}` |
 | `POST /v1/internal/at_all_quota` | 本号能否在群里 @所有人，与 satori-qq 同名同形 |
 | `POST /v1/internal/capabilities` | `send` 状态、`unsupported`、`message_elements`、`limits`、`actions` |
 | `POST /v1/internal/conversation.list` | 最近会话：`id`、`type`、`name`、`unread`、`updated_at`、`digest` 等；`next` 为偏移 |
@@ -79,7 +78,7 @@ HTTP 请求带 `Authorization: Bearer <token>`。账号类接口另带 `Satori-P
 - 收到的图片多半只有缩略图，原图是微信私有的 `wxgf` 容器。语音是 SILK，不转码。
 - 好友/入群申请可以读（`internal/request.list` 与对应事件），但 approve / 删除好友没有实现。微信没有对应概念的方法列在 `capabilities.unsupported`。
 - 微信被系统冻结时，回环端口能握手但不响应，客户端挂起至超时。root 侧 `wxguard` 默认负责解冻。
-- 模块在微信的 `files/.svc` 下存放运行状态、缓存和临时文件。
+- 模块在微信的 `files/.svc` 下存放运行状态、缓存和临时文件。常驻通知是低重要性、无声、不可手动清除的条目；部分 ColorOS 机型开启「隐藏静默通知图标」后，状态栏不显示图标，但通知中心里仍能看到它。
 - 写操作没有开关，成功只表示已交给微信派发，不代表投递成功。风控责任在调用方。
 - 并发 32 个连接，请求体与 WS 消息 16 KiB（`message.create` 16 MiB），单条事件 128 KiB。事件回放 4096 条或 8 MiB（先到者为准）；原生事件队列 256 条 / 4 MiB。不支持 TLS 与 chunked 请求。
 

@@ -142,8 +142,6 @@ cJSON *StoreGuildAnnouncement(Store *, const char *) { return nullptr; }
 cJSON *StoreRequestList(Store *, const char *, int) { return nullptr; }
 ActionResult RoomRemoveMember(const char *, const char *) { return {}; }
 ActionResult RoomSetAdmin(const char *, const char *, bool) { return {}; }
-void KeepaliveWakelockBegin() {}
-void KeepaliveWakelockEnd() {}
 
 // The media senders are stubbed too (the real ones need WeChat's JVM): they record what the backend
 // decided to send, which is exactly what the routing tests are about.

@@ -188,9 +188,17 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
     }
     // The internal/* routes, named like satori-qq's `actions` so a client checks one list on both.
     static const char *const kActions[] = {
-        "status",          "capabilities",   "wakelock",           "pat",
-        "at_all_quota",    "stealth",        "conversation.list",  "message.search",
-        "message.context", "contact.search", "guild.announcement", "request.list",
+        "status",
+        "capabilities",
+        "pat",
+        "at_all_quota",
+        "stealth",
+        "conversation.list",
+        "message.search",
+        "message.context",
+        "contact.search",
+        "guild.announcement",
+        "request.list",
     };
     cJSON *actions = cJSON_CreateArray();
     if (actions) {
@@ -376,7 +384,6 @@ public:
         satori::MediaSetSecret(g_config.token);
         satori::SetMediaResolver(satori::WeChatMediaResolver);
         satori::SetStatusProvider(AddBackendStatus);
-        satori::SetWakelockProvider(satori::KeepaliveWakelock);
         satori::SetPatProvider(satori::PatDispatch);
         satori::SendInit(vm);
         satori::DiscoverInit(vm, g_data_dir);
