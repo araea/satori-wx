@@ -112,7 +112,7 @@ void Enqueue(Scanner *scanner, cJSON *event) {
     const size_t size = strlen(text);
     if (scanner->outbox_count >= kOutbox || scanner->outbox_bytes + size > kOutboxBytes) {
         free(text);
-        ++scanner->dropped;
+        __atomic_fetch_add(&scanner->dropped, 1LL, __ATOMIC_RELAXED);
         return;
     }
     scanner->outbox[scanner->outbox_count++] = text;
@@ -440,5 +440,7 @@ void ScannerStep(Scanner *scanner, bool (*emit)(void *, const char *), void *con
     Flush(scanner, emit, context);
 }
 
-long long ScannerDropped(Scanner *scanner) { return scanner ? scanner->dropped : 0; }
+long long ScannerDropped(Scanner *scanner) {
+    return scanner ? __atomic_load_n(&scanner->dropped, __ATOMIC_RELAXED) : 0;
+}
 } // namespace satori

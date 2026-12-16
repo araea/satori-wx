@@ -22,6 +22,8 @@
 // ---- test state the stubs write to -----------------------------------------------------------
 long long g_next_row = 7000;
 int g_status = 2;
+long long g_watermark = 0;
+int g_file_misses = 0;
 struct SentCall {
     char kind;
     char talker[64];
@@ -56,6 +58,18 @@ Store *LiveStore() { return reinterpret_cast<Store *>(1); }
 bool StoreFindSentImage(Store *, const char *, long long, long long *) { return false; }
 bool StoreFindStalledImage(Store *, const char *, long long, long long *) { return false; }
 // A video row that appears at once, and a status the test can flip to "failed".
+const char *StoreAccountDir(Store *) { return ""; }
+bool StoreFindSentFile(Store *, const char *talker, long long since, const char *title, long long *id) {
+    if (::g_call_count <= 0) return false;
+    if (::g_file_misses > 0) {
+        --::g_file_misses;
+        return false;
+    }
+    const auto &call = ::g_calls[(::g_call_count - 1) % 16];
+    if (call.kind != 'f' || strcmp(talker, call.talker) || strcmp(title, call.title) || since != 0) return false;
+    *id = 9000 + ::g_call_count;
+    return true;
+}
 bool StoreFindSentVideo(Store *, const char *, long long, long long *id) {
     *id = ++::g_next_row;
     return true;
@@ -106,7 +120,7 @@ bool StoreQuoteTarget(Store *, const char *talker, const char *id, QuoteRef *out
 int LiveLoginSn() { return 1; }
 bool StartLiveStore(const char *, EventBus *, int) { return false; }
 const char *StoreSelfId(Store *) { return "self_wxid"; }
-long long StoreWatermark(Store *) { return 0; }
+long long StoreWatermark(Store *) { return ::g_watermark; }
 void StoreSendBegin(Store *, const char *) {}
 void StoreSendEnd(Store *, const char *) {}
 void StoreNoteSent(Store *, long long) {}
@@ -154,7 +168,7 @@ SendResult SendFile(const char *talker, const char *path, const char *title) {
     snprintf(call.title, sizeof(call.title), "%s", title);
     SendResult result{};
     result.ok = true;
-    result.local_id = 9000 + ::g_call_count;
+    result.local_id = -1; // FileSendLogic returns void
     return result;
 }
 SendResult SendQuote(const char *, const char *text, const QuoteRef &quote, const char *mention_ids) {
@@ -529,7 +543,17 @@ int main() {
         g_call_count = 0;
         snprintf(content, sizeof(content), "<file src=\"internal:wechat/self_wxid/_tmp/%s\" title=\"季度 报告.pdf\"/>",
                  pdf_name);
+        g_watermark = -1;
+        Outcome unavailable = Create(content);
+        Check(unavailable.status == 502 && !strcmp(Code(unavailable), "store_unavailable") && g_call_count == 0,
+              "a missing watermark prevents dispatch instead of claiming an old file");
+        cJSON_Delete(unavailable.body);
+        g_watermark = 0;
+        g_file_misses = 2;
         Outcome named = Create(content);
+        const auto *id = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(named.body, 0), "id");
+        Check(g_call_count == 1 && g_file_misses == 0 && cJSON_IsString(id) && !strcmp(id->valuestring, "9001"),
+              "wait for the asynchronous file id without dispatching twice");
         Check(named.status == 200 && g_calls[0].kind == 'f' && !strcmp(g_calls[0].title, "季度 报告.pdf") &&
                   !strcmp(g_calls[0].talker, "filehelper"),
               "a file is sent under its title");
@@ -697,11 +721,13 @@ int main() {
             cJSON_Delete(card.body);
             g_forward_count = 0;
             card = Create("<message forward><message id=\"404\"/></message>");
-            Check(card.status == 400 && !strcmp(Code(card), "forward_message_not_found") && g_forward_count == 0,
+            Check(card.status == 400 && !strcmp(Code(card), "forward_message_not_found") && g_forward_count == 0 &&
+                      strstr(cJSON_GetObjectItemCaseSensitive(card.body, "message")->valuestring, "404"),
                   "an unknown message id");
             cJSON_Delete(card.body);
             card = Create("<message forward><message id=\"300\"/></message>");
-            Check(card.status == 400 && !strcmp(Code(card), "forward_media_unsupported") && g_forward_count == 0,
+            Check(card.status == 400 && !strcmp(Code(card), "forward_media_unsupported") && g_forward_count == 0 &&
+                      strstr(cJSON_GetObjectItemCaseSensitive(card.body, "message")->valuestring, "300"),
                   "a picture cannot be embedded yet");
             cJSON_Delete(card.body);
 

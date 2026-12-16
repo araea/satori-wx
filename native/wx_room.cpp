@@ -57,9 +57,7 @@ jfieldID Field(JNIEnv *env, jclass cls, const char *name, const char *signature)
     return id;
 }
 
-// Resolves the room scenes once, against the first set of WeChat names (wx_names.h) under which every
-// class and member exists. Every class reference is promoted to a global so it stays valid across the JNI
-// calls that follow; a failure clears the half-built cache.
+// Cache the room scenes only once all required JNI references resolve.
 bool ResolveWith(JNIEnv *env, const WxNames &n) {
     auto load = [](const char *name) { return static_cast<jclass>(ReflectLoad(name)); };
     jclass p = load(n.value[kRoomKickCls]), b = load(n.value[kRoomAdminAddCls]), e = load(n.value[kRoomAdminDelCls]);
@@ -116,17 +114,14 @@ bool Resolve(JNIEnv *env, char *detail, size_t size) {
         Detail(detail, size, "%s", reason);
         return false;
     }
-    for (int index = 0; index < WxNamesCount(); ++index) {
-        if (ResolveWith(env, WxNamesAt(index))) {
-            g_ready = true;
-            return true;
-        }
-        // Drop whatever the attempt took before it failed, so the next set starts clean.
-        jclass *held[] = {&g_p, &g_b, &g_e, &g_z2, &g_linked};
-        for (jclass *slot : held) {
-            if (*slot) env->DeleteGlobalRef(*slot);
-            *slot = nullptr;
-        }
+    if (ResolveWith(env, WxNamesNewestBuiltin())) {
+        g_ready = true;
+        return true;
+    }
+    jclass *held[] = {&g_p, &g_b, &g_e, &g_z2, &g_linked};
+    for (jclass *slot : held) {
+        if (*slot) env->DeleteGlobalRef(*slot);
+        *slot = nullptr;
     }
     Detail(detail, size, "room classes not found (version mismatch?)");
     return false;

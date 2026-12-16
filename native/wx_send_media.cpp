@@ -5,15 +5,7 @@
 // is rare next to text), so a WeChat build that renamed one of them costs that one request and
 // never the whole sender.
 //
-// The WeChat names involved are in wx_names.h (8.0.80; wx_discover.cpp tries to find them
-// for other builds). Every sender tries the sets of names in turn and uses the first whose classes and
-// members all exist. In terms of the original 8.0.78 names:
-//   File   pluginsdk.model.app.k0.k()                       -> attachment directory (with '/')
-//          pluginsdk.model.app.k0.f(dir, title, ext)        -> free destination path in it
-//          dx0.r.v(xml)                                     -> parsed <appmsg> content (type 6)
-//          pluginsdk.model.app.k0.I(r, appId, appName, talker, attachPath, thumb) -> Pair(code, msgId)
-//            (AppMsgLogic.sendAppMsg: builds the AppAttachInfo, inserts the message row, starts the
-//             upload; the same call the app's own qs5.v5.dj() ends in)
+// Files use FileSendLogic. Only quotes and merged forwards use the generic AppMsgLogic sender.
 #include "wx_send.h"
 #include "textbuf.h"
 #include "wx_names.h"
@@ -60,8 +52,7 @@ jfieldID Field(JNIEnv *env, jclass cls, const char *name, const char *signature)
     return id;
 }
 
-// Match the constructor layout we actually know how to call. Discovered names may be
-// from a later APK, where resolving <init> alone doesn't guarantee the same argument ABI.
+// Guard the argument layout even if a later symbol table resolves a different constructor.
 bool VideoCrossLayout(const char *desc) {
     if (*desc++ != '(') return false;
     for (const char *kind = "LLLLLLZLLLZZZ"; *kind; ++kind) {
@@ -93,60 +84,23 @@ struct Locals {
 
 jclass LoadClass(const char *name) { return static_cast<jclass>(ReflectLoad(name)); }
 
-// AppMsgLogic: the call that carries files, quote replies and merged forwards. Loaded for one set of names;
-// `ok` says that set fits. The attachment-directory helpers only matter to files, so they are not part of it.
+// Generic app messages are only used for quotes and records.
 struct AppMsgRefs {
-    const WxNames *names = nullptr;
     jclass logic = nullptr, content = nullptr, prepare_class = nullptr;
-    jmethodID attach_dir = nullptr, free_path = nullptr, send_app = nullptr, parse = nullptr, prepare = nullptr;
+    jmethodID send_app = nullptr, parse = nullptr, prepare = nullptr;
     bool ok = false;
 };
 
-void LoadAppMsg(JNIEnv *env, const WxNames &n, Locals &locals, AppMsgRefs *r) {
-    *r = AppMsgRefs{};
+void FindAppMsg(JNIEnv *env, Locals &locals, AppMsgRefs *r) {
+    const auto &n = WxNamesNewestBuiltin();
     r->logic = locals.keep(LoadClass(n.value[kAppMsgCls]));
     r->content = locals.keep(LoadClass(n.value[kContentCls]));
     r->prepare_class = locals.keep(LoadClass(n.value[kPrepareCls]));
     if (env->ExceptionCheck()) env->ExceptionClear();
-    r->attach_dir = StaticMethod(env, r->logic, n.value[kAppMsgAttachDirName], "()Ljava/lang/String;");
-    r->free_path = StaticMethod(env, r->logic, n.value[kAppMsgFreePathName],
-                                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
     r->send_app = StaticMethod(env, r->logic, n.value[kAppMsgSendName], n.value[kAppMsgSendDesc]);
     r->parse = StaticMethod(env, r->content, n.value[kContentParseName], n.value[kContentParseDesc]);
     r->prepare = StaticMethod(env, r->prepare_class, n.value[kPrepareName], "()V");
-    r->names = &n;
     r->ok = r->logic && r->content && r->send_app && r->parse;
-}
-
-// The first set of names under which AppMsgLogic is all there; `r->ok` is false when none is.
-void FindAppMsg(JNIEnv *env, Locals &locals, AppMsgRefs *r) {
-    for (int i = 0; i < WxNamesCount(); ++i) {
-        LoadAppMsg(env, WxNamesAt(i), locals, r);
-        if (r->ok) return;
-    }
-}
-
-// XML text/attribute escaping for the appmsg content.
-void AppendEscaped(char *out, size_t capacity, size_t *used, const char *text) {
-    for (; *text; ++text) {
-        const char *entity = nullptr;
-        switch (*text) {
-            case '&': entity = "&amp;"; break;
-            case '<': entity = "&lt;"; break;
-            case '>': entity = "&gt;"; break;
-            case '"': entity = "&quot;"; break;
-            case '\'': entity = "&apos;"; break;
-            default: break;
-        }
-        const size_t need = entity ? strlen(entity) : 1;
-        if (*used + need + 1 > capacity) return;
-        if (entity)
-            memcpy(out + *used, entity, need);
-        else
-            out[*used] = *text;
-        *used += need;
-    }
-    out[*used] = 0;
 }
 
 // mkdir -p for the directories above `path`.
@@ -282,26 +236,34 @@ SendResult SendFile(const char *talker, const char *path, const char *title) {
     }
     if (!ReflectResolve(result.detail, sizeof(result.detail))) return result;
     Locals locals(env);
-    AppMsgRefs app;
-    FindAppMsg(env, locals, &app);
-    jclass pair_class = locals.keep(env->FindClass("android/util/Pair"));
-    jclass integer_class = locals.keep(env->FindClass("java/lang/Integer"));
-    jclass long_class = locals.keep(env->FindClass("java/lang/Long"));
-    jclass k0 = app.logic, content_class = app.content, prepare_class = app.prepare_class;
-    jmethodID attach_dir = app.attach_dir, free_path = app.free_path, send_app = app.send_app, parse = app.parse,
-              prepare = app.prepare;
-    jfieldID pair_first = Field(env, pair_class, "first", "Ljava/lang/Object;");
-    jfieldID pair_second = Field(env, pair_class, "second", "Ljava/lang/Object;");
-    jmethodID int_value = Method(env, integer_class, "intValue", "()I");
-    jmethodID long_value = Method(env, long_class, "longValue", "()J");
-    if (!app.ok || !attach_dir || !free_path || !pair_class || !pair_first || !pair_second || !int_value ||
-        !long_value) {
-        Detail(result.detail, sizeof(result.detail), "file classes not found (version mismatch?)");
+    // 8.0.81's legacy type-6 AppMsg path leaves an upload for SceneAppMsg to retry.
+    // Its asynchronous n5.callback crashes the main thread on a missing FileUploadToken.
+    // Use the chat UI's FileSendLogic task exclusively, including for audio/video fallback.
+    const auto &n = WxNamesNewestBuiltin();
+    jclass holder = locals.keep(LoadClass(n.value[kFileHolderCls]));
+    jclass logic = locals.keep(LoadClass(n.value[kFileLogicCls]));
+    jclass params = locals.keep(LoadClass(n.value[kFileParamsCls]));
+    jclass k0 = locals.keep(LoadClass(n.value[kAppMsgCls]));
+    char desc[160];
+    jfieldID instance = holder ? env->GetStaticFieldID(holder, n.value[kFileSingletonName],
+                                                       WxClassDesc(n.value[kFileLogicCls], desc, sizeof(desc)))
+                               : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jmethodID ctor = Method(env, params, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V");
+    jfieldID filename = Field(env, params, n.value[kFileTitleName], "Ljava/lang/String;");
+    jmethodID send = Method(env, logic, n.value[kFileSendName], n.value[kFileSendDesc]);
+    jmethodID attach_dir = StaticMethod(env, k0, n.value[kAppMsgAttachDirName], "()Ljava/lang/String;");
+    jmethodID free_path = StaticMethod(env, k0, n.value[kAppMsgFreePathName],
+                                       "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+    if (!instance || !ctor || !filename || !send || !attach_dir || !free_path) {
+        Detail(result.detail, sizeof(result.detail), "file task unavailable (version mismatch?)");
         return result;
     }
-    if (prepare) {
-        env->CallStaticVoidMethod(prepare_class, prepare);
-        if (env->ExceptionCheck()) env->ExceptionClear();
+    jobject sender = locals.keep(env->GetStaticObjectField(holder, instance));
+    if (env->ExceptionCheck() || !sender) {
+        env->ExceptionClear();
+        Detail(result.detail, sizeof(result.detail), "file service unavailable");
+        return result;
     }
 
     // The extension WeChat shows on the bubble and the icon it picks.
@@ -312,108 +274,42 @@ SendResult SendFile(const char *talker, const char *path, const char *title) {
 
     // Where WeChat keeps the attachment: its own naming (collision-free), then our file goes in.
     jstring jtitle = locals.keep(env->NewStringUTF(title));
-    jstring jext = locals.keep(env->NewStringUTF(extension));
-    jstring directory = locals.keep(static_cast<jstring>(env->CallStaticObjectMethod(k0, attach_dir)));
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        directory = nullptr;
-    }
+    jstring jext = jtitle ? locals.keep(env->NewStringUTF(extension)) : nullptr;
+    jstring jtalker = jext ? locals.keep(env->NewStringUTF(talker)) : nullptr;
+    jstring directory =
+        jtalker ? locals.keep(static_cast<jstring>(env->CallStaticObjectMethod(k0, attach_dir))) : nullptr;
     jstring destination =
-        directory
+        !env->ExceptionCheck() && directory
             ? locals.keep(static_cast<jstring>(env->CallStaticObjectMethod(k0, free_path, directory, jtitle, jext)))
             : nullptr;
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        destination = nullptr;
-    }
-    if (!jtitle || !jext || !destination) {
-        Detail(result.detail, sizeof(result.detail), "attachment directory unavailable");
-        return result;
-    }
-    const char *target = env->GetStringUTFChars(destination, nullptr);
+    jobject task = !env->ExceptionCheck() && destination
+                       ? locals.keep(env->NewObject(params, ctor, jtalker, destination))
+                       : nullptr;
+    if (!env->ExceptionCheck() && task) env->SetObjectField(task, filename, jtitle);
+    const char *target = !env->ExceptionCheck() && task ? env->GetStringUTFChars(destination, nullptr) : nullptr;
     if (!target) {
-        Detail(result.detail, sizeof(result.detail), "attachment path unavailable");
+        env->ExceptionClear();
+        Detail(result.detail, sizeof(result.detail), "file task preparation failed");
         return result;
     }
-    char attach_path[1024];
-    snprintf(attach_path, sizeof(attach_path), "%s", target);
+    char attach_path[1200];
+    const int length = snprintf(attach_path, sizeof(attach_path), "%s", target);
     env->ReleaseStringUTFChars(destination, target);
+    if (length <= 0 || length >= static_cast<int>(sizeof(attach_path))) {
+        Detail(result.detail, sizeof(result.detail), "invalid attachment path");
+        return result;
+    }
     // WeChat creates its directories lazily; make sure this one exists before linking into it.
     MakeParents(attach_path);
     if (!LinkOrCopy(path, attach_path, result.detail, sizeof(result.detail))) return result;
 
-    // The content WeChat parses back into its AppMessage: a plain file, type 6.
-    char xml[4096];
-    size_t used = 0;
-    xml[0] = 0;
-    auto put = [&](const char *text) {
-        const size_t n = strlen(text);
-        if (used + n + 1 < sizeof(xml)) {
-            memcpy(xml + used, text, n + 1);
-            used += n;
-        }
-    };
-    char number[32];
-    put("<msg><appmsg appid=\"\" sdkver=\"0\"><title>");
-    AppendEscaped(xml, sizeof(xml), &used, title);
-    put("</title><des></des><action></action><type>6</type><showtype>0</showtype><mediatagname></mediatagname>"
-        "<messageext></messageext><messageaction></messageaction><content></content><contentattr>0</contentattr>"
-        "<url></url><lowurl></lowurl><dataurl></dataurl><lowdataurl></lowdataurl><appattach><totallen>");
-    snprintf(number, sizeof(number), "%lld", static_cast<long long>(info.st_size));
-    put(number);
-    put("</totallen><attachid></attachid><emoticonmd5></emoticonmd5><fileext>");
-    AppendEscaped(xml, sizeof(xml), &used, extension);
-    put("</fileext><cdnattachurl></cdnattachurl><aeskey></aeskey><encryver>0</encryver></appattach><extinfo></extinfo>"
-        "<sourceusername></sourceusername><sourcedisplayname></sourcedisplayname><thumburl></thumburl><md5></md5>"
-        "<statextstr></statextstr></appmsg><fromusername></fromusername><scene>0</scene>"
-        "<appinfo><version>1</version><appname></appname></appinfo><commenturl></commenturl></msg>");
-    jstring jxml = locals.keep(env->NewStringUTF(xml));
-    jobject content = jxml ? locals.keep(env->CallStaticObjectMethod(content_class, parse, jxml)) : nullptr;
+    env->CallVoidMethod(sender, send, task);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
-        content = nullptr;
-    }
-    if (!content) {
-        unlink(attach_path);
-        Detail(result.detail, sizeof(result.detail), "WeChat could not parse the file message");
+        Detail(result.detail, sizeof(result.detail), "file task dispatch threw");
         return result;
     }
-
-    jstring jtalker = locals.keep(env->NewStringUTF(talker));
-    jstring jempty = locals.keep(env->NewStringUTF(""));
-    jstring jattach = locals.keep(env->NewStringUTF(attach_path));
-    jobject pair = jtalker && jempty && jattach
-                       ? locals.keep(env->CallStaticObjectMethod(k0, send_app, content, jempty, jempty, jtalker,
-                                                                 jattach, static_cast<jbyteArray>(nullptr)))
-                       : nullptr;
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        pair = nullptr;
-        Detail(result.detail, sizeof(result.detail), "WeChat's file send threw");
-    }
-    if (!pair) {
-        if (!result.detail[0]) Detail(result.detail, sizeof(result.detail), "WeChat's file send returned nothing");
-        unlink(attach_path);
-        return result;
-    }
-    jobject first = locals.keep(env->GetObjectField(pair, pair_first));
-    jobject second = locals.keep(env->GetObjectField(pair, pair_second));
-    const jint code = first ? env->CallIntMethod(first, int_value) : -1;
-    const jlong local_id = second ? env->CallLongMethod(second, long_value) : -1;
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-    }
-    result.net_id = static_cast<int>(code);
-    if (code != 0 || local_id <= 0) {
-        unlink(attach_path);
-        Detail(result.detail, sizeof(result.detail), "WeChat refused the file (code %d, id %lld)",
-               static_cast<int>(code), static_cast<long long>(local_id));
-        return result;
-    }
-    result.ok = true;
-    result.local_id = local_id;
-    __android_log_print(ANDROID_LOG_INFO, "SatoriWx", "file %s handed to WeChat for %s (local id %lld)", title, talker,
-                        static_cast<long long>(local_id));
+    result.ok = true; // Async. The backend confirms the row before reporting a message id.
     return result;
 }
 
@@ -442,8 +338,8 @@ SendResult SendVideo(const char *talker, const char *path, const char *thumb_pat
     jclass n0 = nullptr, service_interface = nullptr, element_class = nullptr, cross_class = nullptr,
            prepare_class = nullptr;
     jmethodID lookup = nullptr, element_ctor = nullptr, cross_ctor = nullptr, prepare = nullptr;
-    for (int i = 0; i < WxNamesCount() && !names; ++i) {
-        const WxNames &n = WxNamesAt(i);
+    {
+        const WxNames &n = WxNamesNewestBuiltin();
         n0 = locals.keep(LoadClass(n.value[kLocatorCls]));
         service_interface = locals.keep(LoadClass(n.value[kVideoServiceCls]));
         element_class = locals.keep(LoadClass(n.value[kVideoElementCls]));
@@ -549,7 +445,7 @@ SendResult SendQuote(const char *talker, const char *text, const QuoteRef &quote
     Locals locals(env);
     AppMsgRefs app;
     FindAppMsg(env, locals, &app);
-    const WxNames &n = *(app.names ? app.names : &WxNamesAt(0));
+    const WxNames &n = WxNamesNewestBuiltin();
     jclass item_class = locals.keep(LoadClass(n.value[kQuoteItemCls]));
     jclass pair_class = locals.keep(env->FindClass("android/util/Pair"));
     jclass integer_class = locals.keep(env->FindClass("java/lang/Integer"));
@@ -836,10 +732,9 @@ SendResult SendVoice(const char *talker, const char *silk_path, int duration_ms)
            subcore = nullptr, uploader_class = nullptr;
     jmethodID start = nullptr, finish = nullptr, lookup = nullptr, uploader_of = nullptr, uploader_run = nullptr;
     jfieldID legacy = nullptr;
-    // Which of the sets fits is decided by all of it being there; the last one tried is reported when none does.
     const char *missing = "";
-    for (int i = 0; i < WxNamesCount() && !names; ++i) {
-        const WxNames &n = WxNamesAt(i);
+    {
+        const WxNames &n = WxNamesNewestBuiltin();
         logic = locals.keep(LoadClass(n.value[kVoiceLogicCls]));
         n0 = locals.keep(LoadClass(n.value[kLocatorCls]));
         paths_interface = locals.keep(LoadClass(n.value[kVoicePathsCls]));

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Derives native/wx_names.h's values for a WeChat build from its APK: the reference for the on-device
-engine (native/wx_discover.cpp), which follows the same rules.
+"""Derives native/wx_names.h's values for a WeChat build from its APK: the reference for the offline
+engine (native/wx_derive.cpp), which follows the same rules.
 
 WeChat is re-obfuscated on every release, so the obfuscated class names move. What stays put is what the
 code says: log tags, cgi paths, the shape of constructors and methods, and who points at whom. The
@@ -156,7 +156,7 @@ class Finder:
 
     # -- the rules ----------------------------------------------------------------------------------
     def run(self):
-        for step in (self.send, self.recall, self.locator, self.prepare, self.image, self.appmsg, self.video,
+        for step in (self.send, self.recall, self.locator, self.prepare, self.image, self.appmsg, self.file_task, self.video,
                      self.voice, self.room, self.pat):
             step()
         return self.r
@@ -360,6 +360,25 @@ class Finder:
             if 'ImageCallbackCls' in self.r:
                 self.member('ImageContextCallbackName', 'ImageContextCallbackDesc', context, 'f',
                             descriptor(self.r['ImageCallbackCls']), static=False)
+
+    def file_task(self):
+        hits = [(c, m, p) for c, methods in self.anchor('send file toUser:').items()
+                for m, p, _ in methods if shape('(L*;)V', p)]
+        if len(hits) != 1:
+            return self.fail('FileLogicCls', 'file task entry missing or ambiguous')
+        logic, method, proto = hits[0]
+        cls = params(proto)[0]
+        holders = list(self.static_fields_of(logic))
+        if len(holders) != 1 or not any(self.methods(cls, '<init>', '(Ljava/lang/String;Ljava/lang/String;)V')):
+            return self.fail('FileHolderCls', 'file task holder or constructor mismatch')
+        holder, field, _ = holders[0]
+        self.cls_key('FileHolderCls', holder)
+        self.set('FileSingletonName', field)
+        self.cls_key('FileLogicCls', logic)
+        self.cls_key('FileParamsCls', cls)
+        self.set('FileSendName', method)
+        self.set('FileSendDesc', proto)
+        self.member('FileTitleName', None, cls, 'f', 'Ljava/lang/String;', static=False)
 
     def appmsg(self):
         send = '(L*;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)Landroid/util/Pair;'

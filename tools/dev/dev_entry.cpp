@@ -14,8 +14,6 @@
 #include "media.h"
 #include "wx_adapter.h"
 #include "wx_backend.h"
-#include "wx_discover.h"
-#include "wx_names.h"
 #include "wx_live.h"
 #include "wx_media.h"
 #include "wx_keepalive.h"
@@ -23,8 +21,6 @@
 #include "wx_send.h"
 #include "stealth.h"
 #include <android/log.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <jni.h>
@@ -56,6 +52,7 @@ void Status(cJSON *object, bool) {
                                 : status.state == satori::kSendIncompatible ? "incompatible"
                                                                             : "unknown");
         if (status.state_detail[0]) cJSON_AddStringToObject(send, "detail", status.state_detail);
+        if (status.resolved) cJSON_AddNumberToObject(send, "resolve_us", static_cast<double>(status.resolve_us));
         if (status.names[0]) cJSON_AddStringToObject(send, "names", status.names);
         cJSON_AddNumberToObject(send, "sent", static_cast<double>(status.sent));
         cJSON_AddNumberToObject(send, "failed", static_cast<double>(status.failed));
@@ -98,121 +95,7 @@ void *WatchAccount(void *) {
     }
 }
 
-// Cancels one of this process' notifications by id, the way WeChat's own cancel(id) would, so the
-// keeper's "is it still posted" check can be exercised. Development only.
-bool CancelNotification(int id) {
-    JNIEnv *env = static_cast<JNIEnv *>(satori::ReflectEnv());
-    if (!env) return false;
-    bool ok = false;
-    jclass thread = env->FindClass("android/app/ActivityThread");
-    jmethodID current =
-        thread ? env->GetStaticMethodID(thread, "currentApplication", "()Landroid/app/Application;") : nullptr;
-    jobject app = current ? env->CallStaticObjectMethod(thread, current) : nullptr;
-    jclass context = env->FindClass("android/content/Context");
-    jmethodID get =
-        context ? env->GetMethodID(context, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
-    jobject manager = app && get ? env->CallObjectMethod(app, get, env->NewStringUTF("notification")) : nullptr;
-    jclass manager_class = env->FindClass("android/app/NotificationManager");
-    jmethodID cancel = manager_class ? env->GetMethodID(manager_class, "cancel", "(I)V") : nullptr;
-    if (manager && cancel) {
-        env->CallVoidMethod(manager, cancel, id);
-        ok = !env->ExceptionCheck();
-    }
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    return ok;
-}
-
-// One-line control channel on port+100 for poking the sender without going through HTTP:
-//   file <talker> <path> <title...>
-//   cancel <notification id>
-// Replies with one JSON-ish line. Development only.
-void *Control(void *) {
-    satori::StealthNameCurrentThread();
-    const int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    int one = 1;
-    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<uint16_t>(g_config.port + 100));
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) || listen(listener, 4)) return nullptr;
-    for (;;) {
-        const int fd = accept(listener, nullptr, nullptr);
-        if (fd < 0) continue;
-        char line[2048] = {};
-        const ssize_t got = recv(fd, line, sizeof(line) - 1, 0);
-        char reply[512] = "bad command\n";
-        if (got > 0) {
-            line[strcspn(line, "\r\n")] = 0;
-            char *cursor = line;
-            const char *verb = strsep(&cursor, " ");
-            if (verb && !strcmp(verb, "video")) {
-                const char *talker = strsep(&cursor, " ");
-                const char *path = strsep(&cursor, " ");
-                const char *thumb = cursor && strcmp(cursor, "-") ? cursor : "";
-                if (talker && path) {
-                    satori::SendResult r = satori::SendVideo(talker, path, thumb, 3);
-                    snprintf(reply, sizeof(reply), "{\"ok\":%d,\"detail\":\"%s\"}\n", r.ok ? 1 : 0, r.detail);
-                }
-            } else if (verb && !strcmp(verb, "voice")) {
-                // voice <talker> <silk path> <duration ms>
-                const char *talker = strsep(&cursor, " ");
-                const char *path = strsep(&cursor, " ");
-                if (talker && path && cursor) {
-                    satori::SendResult r = satori::SendVoice(talker, path, atoi(cursor));
-                    snprintf(reply, sizeof(reply), "{\"ok\":%d,\"detail\":\"%s\"}\n", r.ok ? 1 : 0, r.detail);
-                }
-            } else if (verb && !strcmp(verb, "quote")) {
-                // quote <talker> <svrid> <localid> <sender> <text...>
-                const char *talker = strsep(&cursor, " ");
-                const char *svr = strsep(&cursor, " ");
-                const char *local = strsep(&cursor, " ");
-                const char *sender = strsep(&cursor, " ");
-                if (talker && svr && local && sender && cursor) {
-                    satori::QuoteRef ref{};
-                    ref.svr_id = atoll(svr);
-                    ref.local_id = atoll(local);
-                    ref.created_s = time(nullptr) - 100;
-                    snprintf(ref.talker, sizeof(ref.talker), "%s", talker);
-                    snprintf(ref.sender, sizeof(ref.sender), "%s", sender);
-                    snprintf(ref.display, sizeof(ref.display), "%s", "测试");
-                    snprintf(ref.text, sizeof(ref.text), "%s", "被引用的一行");
-                    satori::SendResult r = satori::SendQuote(talker, cursor, ref, nullptr);
-                    snprintf(reply, sizeof(reply), "{\"ok\":%d,\"id\":%lld,\"net\":%d,\"detail\":\"%s\"}\n",
-                             r.ok ? 1 : 0, r.local_id, r.net_id, r.detail);
-                }
-            } else if (verb && !strcmp(verb, "discover")) {
-                // discover: derive a name set from the installed APK now (the sender starts this by
-                // itself when every built-in set fails). Development only.
-                satori::DiscoverStart(static_cast<JNIEnv *>(satori::ReflectEnv()));
-                snprintf(reply, sizeof(reply), "{\"ok\":1}\n");
-            } else if (verb && !strcmp(verb, "names")) {
-                int used = snprintf(reply, sizeof(reply), "{\"sets\":%d,\"labels\":[", satori::WxNamesCount());
-                for (int i = 0; i < satori::WxNamesCount() && used > 0 && used < static_cast<int>(sizeof(reply)); ++i)
-                    used += snprintf(reply + used, sizeof(reply) - used, "%s\"%s\"", i ? "," : "",
-                                     satori::WxNamesAt(i).label);
-                if (used > 0 && used < static_cast<int>(sizeof(reply)))
-                    snprintf(reply + used, sizeof(reply) - used, "],\"scene\":\"%s\"}\n",
-                             satori::WxNamesAt(0).value[satori::kSendSceneCls]);
-            } else if (verb && !strcmp(verb, "cancel")) {
-                // cancel <notification id>
-                const bool done = cursor && CancelNotification(atoi(cursor));
-                snprintf(reply, sizeof(reply), "{\"ok\":%d}\n", done ? 1 : 0);
-            } else if (verb && !strcmp(verb, "file")) {
-                const char *talker = strsep(&cursor, " ");
-                const char *path = strsep(&cursor, " ");
-                if (talker && path && cursor) {
-                    satori::SendResult r = satori::SendFile(talker, path, cursor);
-                    snprintf(reply, sizeof(reply), "{\"ok\":%d,\"id\":%lld,\"detail\":\"%s\"}\n", r.ok ? 1 : 0,
-                             r.local_id, r.detail);
-                }
-            }
-        }
-        send(fd, reply, strlen(reply), MSG_NOSIGNAL);
-        close(fd);
-    }
-}
-
+// Use only the authenticated Satori API, including in development.
 void *Boot(void *) {
     satori::StealthNameCurrentThread();
     using GetVms = jint (*)(JavaVM **, jsize, jsize *);
@@ -241,7 +124,6 @@ void *Boot(void *) {
     satori::SetStatusProvider(Status);
     satori::SetPatProvider(satori::PatDispatch);
     satori::SendInit(vm);
-    satori::DiscoverInit(vm, kDataDir);
     // The keeper under test, kept apart from the pinned module's (own notification id, channel,
     // wake-lock tag and state file): the instance number is the dev generation's port offset.
     satori::KeepaliveStart(vm, g_config, kDataDir, g_config.port - 5600);
@@ -251,7 +133,6 @@ void *Boot(void *) {
     if (pthread_create(&thread, nullptr, Serve, nullptr) == 0) pthread_detach(thread);
     if (pthread_create(&thread, nullptr, WatchAccount, nullptr) == 0) pthread_detach(thread);
     satori::StartLiveStore(kDataDir, g_bus, 1);
-    if (pthread_create(&thread, nullptr, Control, nullptr) == 0) pthread_detach(thread);
     return nullptr;
 }
 } // namespace

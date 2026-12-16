@@ -1,5 +1,5 @@
 // Prints the name set the on-device engine derives from an APK, and optionally checks it against a
-// built-in set. The same source the module runs; used to compare with tools/wxnames.py.
+// built-in set. Offline only. The production module contains only the checked table.
 //
 // usage: wxnames_check <base.apk> [--check]
 #include "wx_derive.h"

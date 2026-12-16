@@ -97,9 +97,6 @@ bool ResolveWith(JNIEnv *env, const WxNames &n) {
     return false;
 }
 
-// Resolves the pat classes once, against the first set of WeChat names (wx_names.h) under which they all
-// exist; every reference is promoted to a global. A failure clears the half-built cache so a later call can
-// retry from scratch.
 bool Resolve(JNIEnv *env, char *detail, size_t size) {
     if (g_ready) return true;
     char reason[160] = {};
@@ -107,11 +104,9 @@ bool Resolve(JNIEnv *env, char *detail, size_t size) {
         Detail(detail, size, "%s", reason);
         return false;
     }
-    for (int i = 0; i < WxNamesCount(); ++i) {
-        if (ResolveWith(env, WxNamesAt(i))) {
-            g_ready = true;
-            return true;
-        }
+    if (ResolveWith(env, WxNamesNewestBuiltin())) {
+        g_ready = true;
+        return true;
     }
     Detail(detail, size, "pat classes not found (version mismatch?)");
     return false;

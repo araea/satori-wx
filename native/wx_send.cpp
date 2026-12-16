@@ -1,21 +1,8 @@
 // Reflection-only sender: no hooks, no code patches, no dex, no ArtMethod changes.
 //
-// What it calls, in terms of the WeChat 8.0.78 names (every name is in wx_names.h, with the 8.0.79 ones; WeChat
-// renames its classes on each release and wx_discover.cpp finds them for builds nobody has looked at):
-//   com.tencent.mm.network.a3.c()            static -> j1 dispatcher (com.tencent.mm.network.s)
-//   v51.r0.<init>(String,String,int,int,long,String)  -> inserts the message into the app db
-//   v51.r0.f  (long)                         -> local message id returned by that insert
-//   v51.r0.doScene(com.tencent.mm.network.s, com.tencent.mm.modelbase.u0) -> int
-//   com.tencent.mm.network.y2.<init>()       -> the no-op IOnSceneEnd the app itself uses
-// a3.b(j1, m1) is the same call the app makes, but it hides doScene's return value.
-//
-// Recall (撤回) uses the app's own revoke scene:
-//   ex0.k0.F0 (ex0.j0)  .k(talker, localId) -> com.tencent.mm.storage.e9 (MsgInfo)
-//   com.tencent.mm.modelsimple.d1.<init>(e9, hint, "") -> cgi /cgi-bin/micromsg-bin/revokemsg
-//   d1.doScene(dispatcher, com.tencent.mm.network.y2)   -> int netId (>= 0 accepted).
+// WeChat 8.0.81 only. Resolve on the app class loader after checking the installed build.
 #include "wx_send.h"
 #include "state_hook.h"
-#include "wx_discover.h"
 #include "wx_names.h"
 #include <jni.h>
 #include <pthread.h>
@@ -42,6 +29,7 @@ char g_last_error[160] = {};
 
 // Resolved once on the host class loader and then only read.
 bool g_resolved = false;
+long long g_resolve_us = 0;
 const WxNames *g_names = nullptr; // the set of names the core (text, recall) resolved against
 bool g_dispatcher_ok = false;
 int g_state = kSendUnknown;
@@ -124,46 +112,22 @@ jfieldID StaticField(JNIEnv *env, jclass cls, const char *name, const char *sign
     return id;
 }
 
-// The send pipeline creates arg-less Handlers on the calling thread once the Looper is
-// present; without one those paths throw. Prepare one so dispatch degrades cleanly.
-void PrepareLooper(JNIEnv *env) {
-    jclass looper = env->FindClass("android/os/Looper");
-    if (!looper) {
-        env->ExceptionClear();
-        return;
-    }
-    jmethodID mine = StaticMethod(env, looper, "myLooper", "()Landroid/os/Looper;");
-    jmethodID prepare = StaticMethod(env, looper, "prepare", "()V");
-    if (mine && prepare && !env->CallStaticObjectMethod(looper, mine)) {
-        env->ExceptionClear();
-        env->CallStaticVoidMethod(looper, prepare);
-        if (env->ExceptionCheck()) env->ExceptionClear();
-    }
-    env->DeleteLocalRef(looper);
-}
-
-// Gives the calling thread a Looper when the WeChat build being driven wants one (wx_names.h ThreadLooper):
-// 8.0.78's send pipeline builds Handlers on this thread and throws without one. 8.0.79's dispatch asks
-// whether the thread has a Looper and, if it does, posts the server's answer to it; ours never runs, so the
-// answer (and with it the row leaving "sending") is lost. Idempotent and cheap.
-void EnsureLooper(JNIEnv *env) {
-    const WxNames *names = g_names;
-    if (names && !strcmp(names->value[kThreadLooper], "prepare")) PrepareLooper(env);
-}
-
+// The worker must have no Looper. WeChat would post replies to a thread that never pumps it.
 JNIEnv *Env() {
     if (!g_vm) return nullptr;
     JNIEnv *env = nullptr;
     if (g_vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
         if (g_vm->AttachCurrentThreadAsDaemon(&env, nullptr) != JNI_OK) return nullptr;
     }
-    EnsureLooper(env);
     return env;
 }
 
 jclass LoadClass(JNIEnv *env, jobject loader, jmethodID load, const char *name) {
     jstring text = env->NewStringUTF(name);
-    if (!text) return nullptr;
+    if (!text) {
+        env->ExceptionClear();
+        return nullptr;
+    }
     auto cls = static_cast<jclass>(env->CallObjectMethod(loader, load, text));
     env->DeleteLocalRef(text);
     if (env->ExceptionCheck()) {
@@ -179,7 +143,6 @@ jclass LoadClass(JNIEnv *env, jobject loader, jmethodID load, const char *name) 
 // A set that does not fit leaves no global reference behind.
 bool ResolveWith(JNIEnv *env, jobject loader, jmethodID load, const WxNames &n, char *detail, size_t size) {
     auto name = [&n](WxKey key) { return n.value[key]; };
-    char slash[160];
     jclass r0 = LoadClass(env, loader, load, name(kSendSceneCls));
     jclass noop = LoadClass(env, loader, load, name(kNoopCallbackCls));
     jclass core = LoadClass(env, loader, load, name(kPushCoreCls));
@@ -246,16 +209,21 @@ bool ResolveWith(JNIEnv *env, jobject loader, jmethodID load, const WxNames &n, 
     }
     const bool recall = d1_ctor && d1_do_scene && k0_store && j0_get && e9_is_send;
     if (ok) {
-        g_loader = env->NewGlobalRef(loader);
+        auto global = [&](jobject ref) -> jobject {
+            if (!ref || env->ExceptionCheck()) return nullptr;
+            return env->NewGlobalRef(ref);
+        };
+        g_loader = global(loader);
         g_loader_load = load;
-        g_r0 = static_cast<jclass>(env->NewGlobalRef(r0));
-        g_y2 = static_cast<jclass>(env->NewGlobalRef(noop));
-        g_a3 = static_cast<jclass>(env->NewGlobalRef(core));
-        g_r1 = queue && queue_singleton && queue_dispatcher ? static_cast<jclass>(env->NewGlobalRef(queue)) : nullptr;
-        g_d1 = recall ? static_cast<jclass>(env->NewGlobalRef(d1)) : nullptr;
-        g_k0 = recall ? static_cast<jclass>(env->NewGlobalRef(k0)) : nullptr;
-        g_j0 = recall ? static_cast<jclass>(env->NewGlobalRef(j0)) : nullptr;
-        if (!g_loader || !g_r0 || !g_y2 || !g_a3) {
+        g_r0 = static_cast<jclass>(global(r0));
+        g_y2 = static_cast<jclass>(global(noop));
+        g_a3 = static_cast<jclass>(global(core));
+        g_r1 = queue_singleton && queue_dispatcher ? static_cast<jclass>(global(queue)) : nullptr;
+        g_d1 = recall ? static_cast<jclass>(global(d1)) : nullptr;
+        g_k0 = recall ? static_cast<jclass>(global(k0)) : nullptr;
+        g_j0 = recall ? static_cast<jclass>(global(j0)) : nullptr;
+        if (env->ExceptionCheck() || !g_loader || !g_r0 || !g_y2 || !g_a3) {
+            env->ExceptionClear();
             ok = false;
             Detail(detail, size, "global reference allocation failed");
         } else {
@@ -278,7 +246,6 @@ bool ResolveWith(JNIEnv *env, jobject loader, jmethodID load, const WxNames &n, 
             g_names = &n;
         }
     }
-    (void)slash;
     if (r0) env->DeleteLocalRef(r0);
     if (noop) env->DeleteLocalRef(noop);
     if (core) env->DeleteLocalRef(core);
@@ -287,14 +254,51 @@ bool ResolveWith(JNIEnv *env, jobject loader, jmethodID load, const WxNames &n, 
     if (k0) env->DeleteLocalRef(k0);
     if (j0) env->DeleteLocalRef(j0);
     if (e9) env->DeleteLocalRef(e9);
-    if (!ok && hashmap_global) env->DeleteGlobalRef(hashmap_global);
+    if (!ok) {
+        if (hashmap_global) env->DeleteGlobalRef(hashmap_global);
+        if (g_loader) env->DeleteGlobalRef(g_loader);
+        g_loader = nullptr;
+        g_loader_load = nullptr;
+        jclass *refs[] = {&g_r0, &g_y2, &g_a3, &g_r1, &g_d1, &g_k0, &g_j0};
+        for (auto *ref : refs) {
+            if (*ref) env->DeleteGlobalRef(*ref);
+            *ref = nullptr;
+        }
+    }
     return ok;
 }
 
-// Builds the cache from the host class loader. The app's classes are invisible to native
-// FindClass, so everything goes through ActivityThread.currentApplication()'s loader. Tries each set of
-// names in turn (wx_names.h) and keeps the first that fits; g_names says which.
+// Use PackageManager before loading any obfuscated class. A renamed class can still resolve
+// against a different build while referring to a completely unrelated implementation.
+int VersionCode(JNIEnv *env, jobject app, jclass application) {
+    if (env->PushLocalFrame(8) < 0) {
+        env->ExceptionClear();
+        return -1;
+    }
+    int code = -1;
+    jmethodID get = Method(env, application, "getPackageManager", "()Landroid/content/pm/PackageManager;");
+    jobject manager = get ? env->CallObjectMethod(app, get) : nullptr;
+    if (!env->ExceptionCheck() && manager) {
+        jclass pm = env->GetObjectClass(manager);
+        jmethodID query = Method(env, pm, "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;");
+        jstring package = query ? env->NewStringUTF("com.tencent.mm") : nullptr;
+        jobject info = package ? env->CallObjectMethod(manager, query, package, 0) : nullptr;
+        if (!env->ExceptionCheck() && info) {
+            jfieldID version = Field(env, env->GetObjectClass(info), "versionCode", "I");
+            if (version) code = env->GetIntField(info, version);
+        }
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        code = -1;
+    }
+    env->PopLocalFrame(nullptr);
+    return code;
+}
+
 bool Resolve(JNIEnv *env, char *detail, size_t size) {
+    timespec start{};
+    clock_gettime(CLOCK_MONOTONIC, &start);
     jclass activity_thread = env->FindClass("android/app/ActivityThread");
     if (!activity_thread) {
         env->ExceptionClear();
@@ -313,6 +317,24 @@ bool Resolve(JNIEnv *env, char *detail, size_t size) {
         return false;
     }
     jclass application_class = env->FindClass("android/app/Application");
+    if (!application_class) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(application);
+        env->DeleteLocalRef(activity_thread);
+        Detail(detail, size, "Application class unavailable");
+        return false;
+    }
+    const int code = VersionCode(env, application, application_class);
+    if (code != kWxVersionCode) {
+        if (code < 0)
+            Detail(detail, size, "package info unavailable");
+        else
+            Detail(detail, size, "version mismatch: expected %d, got %d", kWxVersionCode, code);
+        env->DeleteLocalRef(application_class);
+        env->DeleteLocalRef(application);
+        env->DeleteLocalRef(activity_thread);
+        return false;
+    }
     jmethodID get_loader = Method(env, application_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
     jobject loader = get_loader ? env->CallObjectMethod(application, get_loader) : nullptr;
     if (env->ExceptionCheck()) {
@@ -329,20 +351,19 @@ bool Resolve(JNIEnv *env, char *detail, size_t size) {
             env->ExceptionClear();
             Detail(detail, size, "ClassLoader.loadClass unavailable");
         } else {
-            for (int i = 0; i < WxNamesCount() && !ok; ++i)
-                ok = ResolveWith(env, loader, load, WxNamesAt(i), detail, size);
-            // Nothing built in fits: ask the discovery engine for a set derived from this APK.
-            if (!ok) DiscoverStart(env);
+            ok = ResolveWith(env, loader, load, WxNamesNewestBuiltin(), detail, size);
         }
         if (loader_class) env->DeleteLocalRef(loader_class);
         env->DeleteLocalRef(loader);
     }
     env->DeleteLocalRef(application);
-    if (application_class) env->DeleteLocalRef(application_class);
+    env->DeleteLocalRef(application_class);
     env->DeleteLocalRef(activity_thread);
     if (ok) {
+        timespec end{};
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        g_resolve_us = (end.tv_sec - start.tv_sec) * 1000000LL + (end.tv_nsec - start.tv_nsec) / 1000;
         g_resolved = true;
-        EnsureLooper(env);
     }
     return ok;
 }
@@ -457,6 +478,7 @@ void SendStatusGet(SendStatus *status) {
     pthread_mutex_lock(&g_mu);
     status->ready = g_vm != nullptr;
     status->resolved = g_resolved;
+    status->resolve_us = g_resolve_us;
     status->dispatcher = g_dispatcher_ok;
     status->sent = g_sent;
     status->failed = g_failed;
@@ -720,9 +742,7 @@ SendResult SendImage(const char *talker, const char *self_id, const char *path) 
     pthread_mutex_unlock(&g_mu);
     if (!resolved) return result;
 
-    // Everything below is looked up per call (a picture is rare enough) so a build without the
-    // image classes degrades to one failed request, not a broken sender. Each set of names is tried in
-    // turn (wx_names.h); the first whose classes and members all exist is the one used.
+    // Resolve optional image classes only when an image is requested.
     jclass n0 = nullptr, service_interface = nullptr, params_class = nullptr, context_class = nullptr,
            callback_class = nullptr, prepare_class = nullptr;
     jobject service = nullptr, callback = nullptr, context = nullptr, params = nullptr, flow = nullptr;
@@ -731,13 +751,8 @@ SendResult SendImage(const char *talker, const char *self_id, const char *path) 
               prepare = nullptr;
     jfieldID params_source = nullptr, context_kind = nullptr, context_callback = nullptr;
     const WxNames *names = nullptr;
-    for (int i = 0; i < WxNamesCount() && !names; ++i) {
-        const WxNames &n = WxNamesAt(i);
-        jclass *held[] = {&n0, &service_interface, &params_class, &context_class, &callback_class, &prepare_class};
-        for (jclass *slot : held) {
-            if (*slot) env->DeleteLocalRef(*slot);
-            *slot = nullptr;
-        }
+    {
+        const WxNames &n = WxNamesNewestBuiltin();
         n0 = LoadClass(env, g_loader, g_loader_load, n.value[kLocatorCls]);
         service_interface = LoadClass(env, g_loader, g_loader_load, n.value[kImageServiceCls]);
         params_class = LoadClass(env, g_loader, g_loader_load, n.value[kImageParamsCls]);

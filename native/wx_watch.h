@@ -11,6 +11,7 @@ namespace satori {
 // Returns an inotify descriptor watching `database`'s directory, or -1 (no such directory,
 // inotify unavailable). The caller owns it and closes it with close().
 int WatchOpen(const char *database);
+int WatchDirectory(const char *directory);
 // Sleeps up to `timeout_ms` (negative counts as 0), or until a write to the database or its WAL is
 // announced; true when one was. With fd < 0 it just sleeps and returns false. The notice queue is
 // emptied on every wake, so a burst of writes counts as one.

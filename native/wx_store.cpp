@@ -535,6 +535,8 @@ void StoreNoteSent(Store *store, long long local_id) {
 
 bool StoreReady(Store *store) { return store && store->db; }
 const char *StoreError(Store *store) { return store ? store->error : "no store"; }
+const char *StoreAccountDir(Store *store) { return store ? store->account_dir : ""; }
+
 const char *StoreSelfId(Store *store) { return store ? store->self_id : ""; }
 
 long long StoreWatermark(Store *store) {
@@ -1644,7 +1646,7 @@ void ReversePage(Page &page) {
 }
 } // namespace
 
-long long StoreSkipped(Store *store) { return store ? store->skipped : 0; }
+long long StoreSkipped(Store *store) { return store ? __atomic_load_n(&store->skipped, __ATOMIC_RELAXED) : 0; }
 
 long long StorePoll(Store *store, long long since, int login_sn, bool (*emit)(void *context, const char *event),
                     void *context, bool *more) {
@@ -1682,7 +1684,7 @@ long long StorePoll(Store *store, long long since, int login_sn, bool (*emit)(vo
                 if (text && strlen(text) >= kEventSize) {
                     free(text);
                     text = nullptr;
-                    ++store->skipped;
+                    __atomic_fetch_add(&store->skipped, 1LL, __ATOMIC_RELAXED);
                 }
                 if (text) {
                     const bool accepted = emit(context, text);
@@ -2478,6 +2480,39 @@ bool StoreQuoteTarget(Store *store, const char *talker, const char *id, QuoteRef
     }
     free(query);
     return ok;
+}
+
+bool StoreFindSentFile(Store *store, const char *talker, long long since, const char *title, long long *local_id) {
+    if (!store || !store->db || !SafeSql(talker) || since < 0 || !title || !*title || !local_id) return false;
+    char sql[384];
+    const int length = snprintf(sql, sizeof(sql),
+                                "SELECT msgId,content FROM message WHERE rowid > %lld AND talker = '%s' AND isSend = 1 "
+                                "AND (type & 65535) = 49 ORDER BY rowid",
+                                since, talker);
+    if (length <= 0 || length >= static_cast<int>(sizeof(sql))) return false;
+    struct Match {
+        const char *title;
+        long long id;
+    } match{title, 0};
+    auto find = [](Wcdb *db, void *stmt, void *context) {
+        auto &expected = *static_cast<Match *>(context);
+        const char *body = WcdbText(db, stmt, 1);
+        if (!body) return true;
+        XmlSlice app;
+        char kind[16], name[512];
+        if ((!XmlPath(XmlDocument(body), "msg/appmsg", &app) && !XmlChild(XmlDocument(body), "appmsg", &app)) ||
+            !XmlGetText(app, "type", kind, sizeof(kind)) || strcmp(kind, "6") ||
+            !XmlGetText(app, "title", name, sizeof(name)) || strcmp(name, expected.title))
+            return true;
+        expected.id = WcdbInt(db, stmt, 0);
+        return false;
+    };
+    pthread_mutex_lock(&store->mutex);
+    WcdbQuery(store->db, sql, find, &match);
+    pthread_mutex_unlock(&store->mutex);
+    if (match.id <= 0) return false;
+    *local_id = match.id;
+    return true;
 }
 
 bool StoreFindSentVideo(Store *store, const char *talker, long long since, long long *local_id) {

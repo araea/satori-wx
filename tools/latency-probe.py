@@ -23,6 +23,7 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 
 
@@ -63,9 +64,35 @@ def main():
     parser.add_argument('--port', type=int, default=5601)
     parser.add_argument('--token')
     parser.add_argument('--target', default='filehelper')
+    parser.add_argument('--startup', action='store_true',
+                        help='wait for a fresh server and measure its first event to filehelper')
     args = parser.parse_args()
+    if args.startup:
+        args.n = 1
+        if args.target != 'filehelper':
+            parser.error('--startup only sends to filehelper')
     token = args.token or subprocess.run(['su', '-c', 'grep ^token= /data/adb/modules/satori_wx/satori-wx.conf'],
                                          capture_output=True, text=True).stdout.strip().split('=', 1)[-1]
+
+    if args.startup:
+        deadline = time.monotonic() + 30
+        req = urllib.request.Request('http://127.0.0.1:%d/v1/internal/status' % args.port, data=b'{}',
+                                     headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(req, timeout=2) as response:
+                    status = json.load(response)
+                if status['events']['open'] and status['send']['state'] == 'ready':
+                    print('watching=%s resolve_us=%s' % (status['events']['watching'],
+                                                         status['send'].get('resolve_us')), flush=True)
+                    break
+            except urllib.error.HTTPError:
+                raise
+            except OSError:
+                pass
+            time.sleep(0.025)
+        else:
+            raise SystemExit('store or sender not ready')
 
     sock = socket.create_connection(('127.0.0.1', args.port), timeout=15)
     sock.sendall(('GET /v1/events HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
@@ -113,7 +140,8 @@ def main():
         if seen is not None:
             events.append(seen)
         print('#%-2d http %5.0f ms   event %s' % (i, box['http'] * 1000, '%5.0f ms' % (seen * 1000) if seen else ' none'), flush=True)
-        time.sleep(random.uniform(0.05, 2.5))
+        if i + 1 < args.n:
+            time.sleep(random.uniform(0.05, 2.5))
 
     def line(name, values):
         if not values:

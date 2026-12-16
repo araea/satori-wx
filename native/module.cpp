@@ -5,7 +5,6 @@
 #include "wx_adapter.h"
 #include "wx_backend.h"
 #include "wx_capabilities.h"
-#include "wx_discover.h"
 #include "wx_keepalive.h"
 #include "wx_key.h"
 #include "wx_live.h"
@@ -114,6 +113,7 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
                                 : status.state == satori::kSendIncompatible ? "incompatible"
                                                                             : "unknown");
         if (status.state_detail[0]) cJSON_AddStringToObject(send, "detail", status.state_detail);
+        if (status.resolved) cJSON_AddNumberToObject(send, "resolve_us", static_cast<double>(status.resolve_us));
         if (status.names[0]) cJSON_AddStringToObject(send, "names", status.names);
         cJSON_AddNumberToObject(send, "sent", static_cast<double>(status.sent));
         cJSON_AddNumberToObject(send, "failed", static_cast<double>(status.failed));
@@ -386,7 +386,6 @@ public:
         satori::SetStatusProvider(AddBackendStatus);
         satori::SetPatProvider(satori::PatDispatch);
         satori::SendInit(vm);
-        satori::DiscoverInit(vm, g_data_dir);
         // Key capture is installed even while switched off: WeChat registers its SQLCipher key
         // during startup, and enabling later must not wait for the next process restart.
         satori::KeyCaptureStart(vm, g_data_dir);

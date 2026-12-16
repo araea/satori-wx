@@ -1,5 +1,7 @@
 #include "wx_backend.h"
 #include "wx_live.h"
+#include "wx_watch.h"
+#include <unistd.h>
 #include "wx_forward.h"
 #include "wx_room.h"
 #include "wx_send.h"
@@ -124,10 +126,9 @@ constexpr size_t kMedia = 8; // media elements per request
 constexpr size_t kSegments = 2 * kMedia + 1;
 constexpr size_t kImageMax = 8u << 20;   // decoded bytes accepted from an inline picture
 constexpr size_t kInlineMax = 12u << 20; // ...and from any other inline media (a request is <= 16 MiB)
-constexpr int kImageConfirmMs = 6000;    // how long to wait for WeChat to insert the picture's row
-constexpr int kRowWaitMs = 6000;         // ...and a video's row
+constexpr int kRowWaitMs = 6000;         // maximum time to confirm one asynchronous row
 constexpr int kSettleMs = 8000;          // ceiling for waiting on one file/video upload to finish
-constexpr int kRequestBudgetMs = 12000;  // ...and for all the waiting one request may do (the server thread is shared)
+constexpr int kRequestBudgetMs = 12000;  // ...and for all the waiting one request may do (shared by all message parts)
 
 enum class Kind { Text, Image, Video, Audio, File };
 // What is actually sent. A <video> that is not an MP4 family container, or an <audio> in a format
@@ -327,8 +328,9 @@ const char *ResolveSource(Kind kind, const char *src, char *path, size_t capacit
 void CleanTitle(const char *in, char *out, size_t capacity) {
     size_t used = 0;
     for (const unsigned char *p = reinterpret_cast<const unsigned char *>(in); *p && used + 1 < capacity; ++p) {
-        if (*p < 0x20 || *p == 0x7f || *p == '/' || *p == '\\') continue;
-        if (used + 4 >= capacity && *p >= 0x80) break; // never cut a UTF-8 sequence in half
+        if ((!used && *p == ' ') || *p < 0x20 || *p == 0x7f || *p == '/' || *p == '\\') continue;
+        const size_t width = *p >= 0xf0 ? 4 : *p >= 0xe0 ? 3 : *p >= 0xc0 ? 2 : 1;
+        if (used + width >= capacity) break;
         out[used++] = static_cast<char>(*p);
     }
     while (used && (out[used - 1] == ' ' || out[used - 1] == '.')) --used;
@@ -485,22 +487,49 @@ long long NowMs() {
     return static_cast<long long>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
 }
 
-void Pause(int ms) {
-    const timespec pause{0, ms * 1000 * 1000};
-    nanosleep(&pause, nullptr);
-}
-
-// Waits (bounded by both `limit_ms` and what is left of the request's budget) until WeChat's own
-// row leaves "sending": 2 = sent, 5 = failed, 1 = still uploading when the wait ran out.
-int WaitSettled(Store *store, long long local_id, int limit_ms, long long deadline) {
-    int status = 1;
-    const long long stop = NowMs() + limit_ms < deadline ? NowMs() + limit_ms : deadline;
-    for (;;) {
-        if (!StoreSentStatus(store, local_id, &status)) status = 1;
-        if (status != 1 || NowMs() >= stop) return status;
-        Pause(100);
+// Each serial send owns its notice queue. Sharing the live scanner's fd would steal its wakes.
+// Watch before the first read. Notifications are hints only: WAL writes can precede commit.
+class SendWait {
+public:
+    explicit SendWait(Store *store) : fd_(WatchDirectory(StoreAccountDir(store))) {}
+    ~SendWait() {
+        if (fd_ >= 0) close(fd_);
     }
-}
+    SendWait(const SendWait &) = delete;
+    SendWait &operator=(const SendWait &) = delete;
+
+    template <typename Check> bool Until(long long deadline, Check check) {
+        bool tail = false;
+        for (;;) {
+            if (check()) return true;
+            const long long left = deadline - NowMs();
+            if (left <= 0) return false;
+            const int fallback = tail ? 8 : 50;
+            const bool changed = WatchWait(fd_, left < fallback ? left : fallback);
+            // Bound the SQL query rate during a burst of unrelated writes.
+            if (changed && tail && NowMs() < deadline) WatchWait(-1, 1);
+            tail = changed;
+        }
+    }
+
+    template <typename Check> bool Row(long long deadline, Check check) {
+        const long long stop = NowMs() + kRowWaitMs;
+        return Until(stop < deadline ? stop : deadline, check);
+    }
+
+    int Settled(Store *store, long long id, int limit_ms, long long deadline) {
+        int status = 1;
+        const long long stop = NowMs() + limit_ms;
+        Until(stop < deadline ? stop : deadline, [&] {
+            if (!StoreSentStatus(store, id, &status)) status = 1;
+            return status != 1;
+        });
+        return status;
+    }
+
+private:
+    int fd_;
+};
 
 // How long a file or video of `bytes` is given to finish uploading before the request answers.
 int SettleLimit(long long bytes) {
@@ -530,8 +559,8 @@ void QuoteDisplayName(Store *store, const char *channel_id, QuoteRef &quote) {
 // The messages one <message> part stands for. `already_sent` is what earlier parts of the same
 // request delivered (a failure reports the total); `tolerate_blank` lets a part with nothing to send
 // (whitespace, an <author/> alone) pass as an empty list instead of failing the whole request.
-Response CreateOne(const Request &request, Store *store, const char *content, size_t already_sent,
-                   bool tolerate_blank) {
+Response CreateOne(const Request &request, Store *store, const char *content, size_t already_sent, bool tolerate_blank,
+                   long long deadline) {
     if (!store) return {503, nullptr};
     const char *channel_id = Text(request, "channel_id");
     if (!*channel_id || !*content) return {400, nullptr};
@@ -563,9 +592,10 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
         if (spans[i].kind == 'i') ++images;
     if (images > kImages) return BadRequest("too_many_images", "at most 4 pictures per message.create");
     Segment segments[kSegments];
+    const size_t content_size = strlen(content);
     size_t segment_count = 0, cursor = 0;
     for (size_t i = 0; i <= span_count; ++i) {
-        const size_t stop = i < span_count ? spans[i].begin : strlen(content);
+        const size_t stop = i < span_count ? spans[i].begin : content_size;
         if (stop > cursor) {
             segments[segment_count].begin = cursor;
             segments[segment_count].end = stop;
@@ -590,20 +620,21 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
         char ids[2100];
         bool blank;
     };
-    auto *texts = static_cast<Text *>(calloc(kSegments, sizeof(Text)));
+    auto *texts = static_cast<Text *>(calloc(segment_count, sizeof(Text)));
     if (!texts) return {500, nullptr};
     size_t sendable = 0;
     for (size_t i = 0; i < segment_count; ++i) {
         Segment &segment = segments[i];
         if (segment.kind != Kind::Text) {
             const ImageSpan tag{segment.begin, segment.end};
-            char *src = static_cast<char *>(malloc(strlen(content) + 1));
+            const size_t capacity = segment.end - segment.begin + 1;
+            char *src = static_cast<char *>(malloc(capacity));
             if (!src) {
                 free(texts);
                 return {500, nullptr};
             }
             src[0] = 0;
-            const bool has_src = TagAttribute(content, tag, "src", src, strlen(content) + 1) && *src;
+            const bool has_src = TagAttribute(content, tag, "src", src, capacity) && *src;
             const char *detail = "";
             char original[256] = {};
             const char *failure = has_src ? ResolveSource(segment.kind, src, segment.path, sizeof(segment.path),
@@ -674,15 +705,24 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
         free(texts);
         return {500, nullptr};
     }
-    const long long deadline = NowMs() + kRequestBudgetMs;
     size_t sent_count = already_sent;
     for (size_t i = 0; i < segment_count; ++i) {
+        if (NowMs() >= deadline) {
+            cJSON_Delete(list);
+            free(texts);
+            return FailureAfter("send_timeout", "request budget exhausted", true, sent_count);
+        }
         cJSON *message = nullptr;
         const Segment &segment = segments[i];
         const bool before_quote = quote_present && segment.end <= quote_pos;
         if (segment.route == Route::Image) {
             if (quote_pending && !before_quote) quote_pending = false;
             const long long before = StoreWatermark(store);
+            if (before < 0) {
+                cJSON_Delete(list);
+                free(texts);
+                return FailureAfter("store_unavailable", "cannot track the outgoing image", false, sent_count);
+            }
             SendResult sent = SendImage(channel_id, StoreSelfId(store), segment.path);
             if (!sent.ok) {
                 cJSON_Delete(list);
@@ -691,11 +731,9 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
             }
             // The pipeline is asynchronous: only a row in WeChat's own table proves it started.
             long long local_id = 0;
-            bool confirmed = false;
-            for (int waited = 0; waited < kImageConfirmMs && !confirmed; waited += 40) {
-                confirmed = StoreFindSentImage(store, channel_id, before, &local_id);
-                if (!confirmed) Pause(40);
-            }
+            SendWait wait(store);
+            const bool confirmed =
+                wait.Row(deadline, [&] { return StoreFindSentImage(store, channel_id, before, &local_id); });
             if (!confirmed) {
                 cJSON_Delete(list);
                 free(texts);
@@ -708,8 +746,8 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
                         "WeChat recorded the picture but its pipeline stalled (content empty); the image was not sent",
                         false, sent_count);
                 return FailureAfter("image_unconfirmed",
-                                    "WeChat did not record the picture within 6 seconds; it may still be sent", false,
-                                    sent_count);
+                                    "WeChat did not record the picture before the deadline; it may still be sent",
+                                    false, sent_count);
             }
             StoreNoteSent(store, local_id);
             message = SentMediaMessage(store, channel_id, local_id, segment);
@@ -719,61 +757,41 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
             const char *what = video ? "video" : voice ? "voice message" : "file";
             if (quote_pending && !before_quote) quote_pending = false;
             long long local_id = 0;
-            if (voice) {
-                const long long before = StoreWatermark(store);
-                SendResult sent = SendVoice(channel_id, segment.path, static_cast<int>(segment.duration_ms));
-                if (!sent.ok) {
-                    cJSON_Delete(list);
-                    free(texts);
-                    return FailureAfter("send_failed", sent.detail, sent.rejected, sent_count);
-                }
-                bool found = false;
-                for (int waited = 0; waited < kRowWaitMs && !found; waited += 50) {
-                    found = StoreFindSentVoice(store, channel_id, before, &local_id);
-                    if (!found) Pause(50);
-                }
-                if (!found) {
-                    cJSON_Delete(list);
-                    free(texts);
-                    return FailureAfter(
-                        "voice_unconfirmed",
-                        "WeChat did not record the voice message within 6 seconds; it may still be sent", false,
-                        sent_count);
-                }
-            } else if (video) {
-                const long long before = StoreWatermark(store);
-                SendResult sent = SendVideo(channel_id, segment.path, segment.poster, segment.duration_s);
-                if (!sent.ok) {
-                    cJSON_Delete(list);
-                    free(texts);
-                    return FailureAfter("send_failed", sent.detail, sent.rejected, sent_count);
-                }
-                // The video task runs in WeChat's own coroutine; its row appears when it starts.
-                bool found = false;
-                for (int waited = 0; waited < kRowWaitMs && !found; waited += 50) {
-                    found = StoreFindSentVideo(store, channel_id, before, &local_id);
-                    if (!found) Pause(50);
-                }
-                if (!found) {
-                    cJSON_Delete(list);
-                    free(texts);
-                    return FailureAfter("video_unconfirmed",
-                                        "WeChat did not record the video within 6 seconds; it may still be sent", false,
-                                        sent_count);
-                }
-            } else {
-                SendResult sent = SendFile(channel_id, segment.path, segment.title);
-                if (!sent.ok) {
-                    cJSON_Delete(list);
-                    free(texts);
-                    return FailureAfter("send_failed", sent.detail, sent.rejected, sent_count);
-                }
-                local_id = sent.local_id;
+            const long long before = StoreWatermark(store);
+            if (before < 0) {
+                cJSON_Delete(list);
+                free(texts);
+                return FailureAfter("store_unavailable", "cannot track the outgoing message", false, sent_count);
+            }
+            SendResult sent = voice   ? SendVoice(channel_id, segment.path, static_cast<int>(segment.duration_ms))
+                              : video ? SendVideo(channel_id, segment.path, segment.poster, segment.duration_s)
+                                      : SendFile(channel_id, segment.path, segment.title);
+            if (!sent.ok) {
+                cJSON_Delete(list);
+                free(texts);
+                return FailureAfter("send_failed", sent.detail, sent.rejected, sent_count);
+            }
+            SendWait wait(store);
+            const bool found = wait.Row(deadline, [&] {
+                if (voice) return StoreFindSentVoice(store, channel_id, before, &local_id);
+                if (video) return StoreFindSentVideo(store, channel_id, before, &local_id);
+                return StoreFindSentFile(store, channel_id, before, segment.title, &local_id);
+            });
+            if (!found) {
+                cJSON_Delete(list);
+                free(texts);
+                char detail[128];
+                snprintf(detail, sizeof(detail),
+                         "WeChat did not record the %s before the deadline; it may still be sent", what);
+                return FailureAfter(voice   ? "voice_unconfirmed"
+                                    : video ? "video_unconfirmed"
+                                            : "file_unconfirmed",
+                                    detail, false, sent_count);
             }
             StoreNoteSent(store, local_id);
             // The row exists now and WeChat is uploading; a failure it reports quickly (no network,
             // a rejected file) is worth telling the caller, a slow upload is left to finish.
-            const int status = WaitSettled(store, local_id, SettleLimit(segment.size), deadline);
+            const int status = wait.Settled(store, local_id, SettleLimit(segment.size), deadline);
             if (status == 5) {
                 cJSON_Delete(list);
                 free(texts);
@@ -791,22 +809,25 @@ Response CreateOne(const Request &request, Store *store, const char *content, si
                 if (StoreQuoteTarget(store, channel_id, quote_id, &target)) {
                     QuoteDisplayName(store, channel_id, target);
                     const long long before = StoreWatermark(store);
+                    if (before < 0) {
+                        cJSON_Delete(list);
+                        free(texts);
+                        return FailureAfter("store_unavailable", "cannot track the outgoing reply", false, sent_count);
+                    }
                     sent = SendQuote(channel_id, texts[i].plain, target, texts[i].ids);
                     quoted = sent.ok;
                     if (quoted && sent.local_id <= 0) {
                         // WeChat's send pipeline takes the reply and inserts its row a moment later.
                         long long local_id = 0;
-                        bool found = false;
-                        for (int waited = 0; waited < kRowWaitMs && !found; waited += 50) {
-                            found = StoreFindSentQuote(store, channel_id, before, &local_id);
-                            if (!found) Pause(50);
-                        }
+                        SendWait wait(store);
+                        const bool found = wait.Row(
+                            deadline, [&] { return StoreFindSentQuote(store, channel_id, before, &local_id); });
                         if (!found) {
                             cJSON_Delete(list);
                             free(texts);
                             return FailureAfter(
                                 "send_unconfirmed",
-                                "WeChat did not record the reply within 6 seconds; it may still be sent", false,
+                                "WeChat did not record the reply before the deadline; it may still be sent", false,
                                 sent_count);
                         }
                         sent.local_id = local_id;
@@ -904,18 +925,18 @@ Response PrepareForward(const Request &request, Store *store, const char *conten
         if (entry.ref_id[0]) {
             QuoteRef target;
             if (!StoreQuoteTarget(store, channel_id, entry.ref_id, &target)) {
-                free(entries);
                 char detail[120];
                 snprintf(detail, sizeof(detail),
                          "there is no message %s in this conversation to put in the merged forward", entry.ref_id);
+                free(entries);
                 return BadRequest("forward_message_not_found", detail);
             }
             if (target.row_type != 1) {
-                free(entries);
                 char detail[120];
                 snprintf(detail, sizeof(detail),
                          "message %s is not a text message; only text can be put in a merged forward yet",
                          entry.ref_id);
+                free(entries);
                 return BadRequest("forward_media_unsupported", detail);
             }
             if (strlen(target.text) > kForwardText) {
@@ -948,23 +969,24 @@ Response PrepareForward(const Request &request, Store *store, const char *conten
 }
 
 // Sends one prepared card and answers with its Message.
-Response SendPreparedForward(const Request &request, Store *store, const PreparedForward &forward,
-                             size_t already_sent) {
+Response SendPreparedForward(const Request &request, Store *store, const PreparedForward &forward, size_t already_sent,
+                             long long deadline) {
     const char *channel_id = Text(request, "channel_id");
+    if (NowMs() >= deadline) return FailureAfter("send_timeout", "request budget exhausted", true, already_sent);
     const long long before = StoreWatermark(store);
+    if (before < 0) return FailureAfter("store_unavailable", "cannot track the outgoing record", false, already_sent);
     SendResult sent = SendForward(channel_id, forward.card.title, forward.card.desc, forward.card.record);
     if (!sent.ok) return FailureAfter("send_failed", sent.detail, sent.rejected, already_sent);
     long long local_id = sent.local_id;
     // WeChat's newer pipeline inserts the row a moment after it takes the message and does not say which.
-    for (int waited = 0; local_id <= 0 && waited < kRowWaitMs; waited += 50) {
-        if (!StoreFindSentRecord(store, channel_id, before, &local_id)) Pause(50);
-    }
+    SendWait wait(store);
+    if (local_id <= 0) wait.Row(deadline, [&] { return StoreFindSentRecord(store, channel_id, before, &local_id); });
     if (local_id <= 0)
         return FailureAfter("send_unconfirmed",
-                            "WeChat did not record the chat record within 6 seconds; it may still be sent", false,
+                            "WeChat did not record the chat record before the deadline; it may still be sent", false,
                             already_sent);
     StoreNoteSent(store, local_id);
-    if (WaitSettled(store, local_id, kSettleMs, NowMs() + kSettleMs) == 5)
+    if (wait.Settled(store, local_id, kSettleMs, deadline) == 5)
         return FailureAfter("send_failed", "WeChat could not send the chat record (its send status is failed)", false,
                             already_sent);
     char id[32];
@@ -985,6 +1007,7 @@ Response CreateMessages(const Request &request, Store *store) {
     const char *content = Text(request, "content");
     if (!store) return {503, nullptr};
     if (!*Text(request, "channel_id") || !*content) return {400, nullptr};
+    const long long deadline = NowMs() + kRequestBudgetMs;
     MessagePart parts[kParts + 1];
     const size_t count = MessageParts(content, parts, kParts + 1);
     if (count > kParts) return BadRequest("too_many_messages", "at most 16 <message> parts per message.create");
@@ -993,7 +1016,7 @@ Response CreateMessages(const Request &request, Store *store) {
             return BadRequest(
                 "forward_unsupported",
                 "forwarding a single message by id is not supported; put it inside a <message forward> to merge-forward");
-    if (count <= 1 && !strstr(content, "<message")) return CreateOne(request, store, content, 0, false);
+    if (count <= 1 && !strstr(content, "<message")) return CreateOne(request, store, content, 0, false, deadline);
 
     // Build every card first: a bad line fails the request before anything is sent.
     PreparedForward prepared[kParts] = {};
@@ -1028,7 +1051,7 @@ Response CreateMessages(const Request &request, Store *store) {
     for (size_t i = 0; i < count; ++i) {
         Response part;
         if (parts[i].kind == 'm') {
-            part = SendPreparedForward(request, store, prepared[i], delivered);
+            part = SendPreparedForward(request, store, prepared[i], delivered, deadline);
             if (part.status == 200 && part.body) {
                 cJSON_AddItemToArray(all, part.body);
                 ++delivered;
@@ -1043,7 +1066,7 @@ Response CreateMessages(const Request &request, Store *store) {
             }
             memcpy(slice, content + parts[i].begin, parts[i].end - parts[i].begin);
             slice[parts[i].end - parts[i].begin] = 0;
-            part = CreateOne(request, store, slice, delivered, true);
+            part = CreateOne(request, store, slice, delivered, true, deadline);
             free(slice);
             if (part.status == 200 && part.body) {
                 // Move the part's messages into the combined reply.

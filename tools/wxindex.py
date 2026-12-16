@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Index of a WeChat APK's dex files for the name-discovery rules (wxnames.py).
 
-Offline research tool, same job as native/wx_discover.cpp does on the phone: classes with their super
+Offline research tool, same job as native/wx_derive.cpp: classes with their super
 class, interfaces, fields and methods, plus the string constants that methods load ("anchors": WeChat's
 obfuscation shuffles names but not the log tags and cgi paths in its code).
 

@@ -148,6 +148,7 @@ enum Anchor {
     kRawImg,
     kForwardInfo,
     kAppMsg,
+    kFileTask,
     kVideoService,
     kSubCoreVoice,
     kVoiceService,
@@ -174,6 +175,7 @@ const char *const kAnchors[kAnchorCount] = {
     "msg_raw_img_send",
     "ForwardInfo{forwardFromImgId=",
     "MicroMsg.AppMsgLogic",
+    "send file toUser:",
     "MicroMsg.VideoMsg.VideoMsgSendFeatureService",
     "MicroMsg.SubCoreVoice",
     "MicroMsg.SceneVoiceService",
@@ -293,6 +295,7 @@ private:
     void RulePrepare();
     void RuleImage();
     void RuleAppMsg();
+    void RuleFile();
     void RuleVideo();
     void RuleVoice();
     void RuleRoom();
@@ -1073,6 +1076,26 @@ void Engine::RuleImage() {
     }
 }
 
+void Engine::RuleFile() {
+    if (AnchorCount(kFileTask) != 1) return;
+    const Hit &send = AnchorAt(kFileTask, 0);
+    if (!ShapeMatch("(L*;)V", send.proto)) return;
+    char params[1][160];
+    if (Params(send.proto, params, 1) != 1) return;
+    const int cls = Find(params[0]);
+    Mem ctor[2], holder[2];
+    if (cls < 0 || MethodsOf(cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V", 0, ctor, 2) != 1 ||
+        StaticFieldsOf(send.cls, holder, 2) != 1)
+        return;
+    SetClass(kFileHolderCls, classes_[holder[0].cls].desc);
+    Set(kFileSingletonName, holder[0].name);
+    SetClass(kFileLogicCls, send.cls);
+    SetClass(kFileParamsCls, params[0]);
+    Set(kFileSendName, send.method);
+    Set(kFileSendDesc, send.proto);
+    Member(kFileTitleName, static_cast<WxKey>(-1), cls, 'f', "Ljava/lang/String;", 0, -1);
+}
+
 void Engine::RuleAppMsg() {
     static const char kSend[] =
         "(L*;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)Landroid/util/Pair;";
@@ -1339,6 +1362,7 @@ void Engine::Run(const WxNames &hints) {
     RulePrepare();
     RuleImage();
     RuleAppMsg();
+    RuleFile();
     RuleVideo();
     RuleVoice();
     RuleRoom();

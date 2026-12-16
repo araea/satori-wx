@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 
-// Derives a name set for a WeChat build from its APK: the on-device counterpart of tools/wxnames.py.
+// Derives a name set for a WeChat build from its APK: the offline counterpart of tools/wxnames.py.
 //
 // WeChat is re-obfuscated on every release, so class names move. What stays is what the code says:
 // log tags, cgi paths, the shape of constructors and methods, and who refers to whom. The rules start
@@ -13,7 +13,7 @@
 //
 // A key that no rule can derive is carried over from the previous set: MsgInfoIsSendField is a field
 // of a library class (not obfuscated), and ThreadLooper is a behaviour switch that the next build
-// inherits (8.0.80 does not prepare a Looper; see wx_send.cpp EnsureLooper).
+// inherits (8.0.81 does not prepare a Looper).
 namespace satori {
 
 // The longest value is the video cross-object constructor (about 120 characters).
@@ -24,7 +24,7 @@ struct DerivedNames {
     // Why a key is empty, for the host tool; the module never reads it.
     char reason[kWxKeyCount][96];
     const char *Get(WxKey key) const { return value[key]; }
-    // Every key has a value: a set with holes is not installed (see WxNamesInstall).
+    // Every key has a value.
     bool Complete() const;
 };
 

@@ -1,2 +1,2 @@
 #pragma once
-#define SATORI_WX_VERSION "0.27.1"
+#define SATORI_WX_VERSION "0.28.0"

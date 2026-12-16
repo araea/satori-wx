@@ -42,6 +42,11 @@ int WatchOpen(const char *database) {
     char *slash = strrchr(directory, '/');
     if (!slash) return -1;
     *slash = 0;
+    return WatchDirectory(directory);
+}
+
+int WatchDirectory(const char *directory) {
+    if (!directory || !*directory) return -1;
     const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0) return -1;
     if (inotify_add_watch(fd, directory, IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO) < 0) {

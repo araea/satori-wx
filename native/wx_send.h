@@ -4,19 +4,10 @@
 
 // Reflection-based WeChat message sender.
 //
-// It calls WeChat's own send pipeline through the host class loader instead of patching
-// any code: the app's `v51.r0` (NetSceneSendMsg) constructor inserts the message into the
-// app's own database and `doScene()` dispatches it to the mars transport, exactly as the
-// app does. Nothing is hooked, no ArtMethod is rewritten and no dex is loaded.
-//
-// Only usable after SendInit() (JavaVM from postAppSpecialize). There is no on/off switch, no
-// target whitelist and no rate limit: a client's message.create is dispatched immediately, like
-// any other Satori implementation. Not connecting the client is how you stop it sending.
-// Delivery is asynchronous: a successful call means the scene was accepted for dispatch, not
-// that the peer received anything.
+// Version-gated JNI dispatch through the host class loader. A successful call means
+// WeChat accepted the request. Delivery and upload confirmation are asynchronous.
 namespace satori {
 void SendInit(void *vm);
-bool SendReady();
 struct SendResult {
     bool ok;
     bool rejected;      // refused before dispatch (bad request or not allowed, e.g. recalling someone else's message)
@@ -36,12 +27,8 @@ SendResult SendText(const char *talker, const char *content, const char *mention
 // "a message exists": callers confirm with the database (StoreFindSentImage) before claiming
 // anything. `self_id` is this account's wxid (the pipeline needs the sender).
 SendResult SendImage(const char *talker, const char *self_id, const char *path);
-// Sends a local file as a WeChat file message (the grey "file" bubble, type-6 appmsg) through the
-// same code the chat UI reaches: WeChat's own AppMsgLogic inserts the row, tracks the attachment
-// and starts its own upload. The row exists when this returns; the upload finishes on its own
-// afterwards (poll the row's status: 1 sending, 2 sent, 5 failed). `title` is the file name the
-// recipient sees. The file is hard-linked (or copied) into WeChat's attachment directory first, so
-// the caller may delete its own copy as soon as this returns.
+// Schedules WeChat's file task using a private copy in its attachment directory.
+// No synchronous id. The backend matches the new outgoing row by conversation and title.
 SendResult SendFile(const char *talker, const char *path, const char *title);
 // Sends a local video (H.264/AAC MP4) as a WeChat video message: the playable bubble, not a file.
 // It hands the file to WeChat's video-send feature service (the one behind "send video" in the
@@ -61,8 +48,7 @@ SendResult SendVideo(const char *talker, const char *path, const char *thumb_pat
 SendResult SendQuote(const char *talker, const char *text, const QuoteRef &quote, const char *mention_ids);
 // Sends a merged-forward card (WeChat's "聊天记录": an appmsg of type 19) to `talker`. `record_info` is the
 // <recordinfo> XML the card carries (ForwardBuild), `title` and `desc` its headline and preview. WeChat's
-// AppMsgLogic inserts the row and sends it, as it does for a file; nothing is uploaded, the records travel
-// inside the message. The row exists when this returns (`local_id`); poll its status like a file's.
+// AppMsgLogic carries the records inline. A missing id requires asynchronous confirmation.
 SendResult SendForward(const char *talker, const char *title, const char *desc, const char *record_info);
 // Sends a SILK voice file (WeChat's own voice format: "\x02#!SILK_V3" followed by length-prefixed 20 ms
 // packets) as a voice message, through the code the recorder's "stop" and the forward-voice action
@@ -94,6 +80,7 @@ int SendProbe();
 // and reset on restart.
 struct SendStatus {
     bool ready;            // JavaVM is wired into the sender (it will attempt to resolve)
+    long long resolve_us;  // Successful core resolution, including the installed build check.
     bool resolved;         // WeChat send classes are cached on the host class loader
     bool dispatcher;       // the network dispatcher was reachable at the last probe
     long long sent;        // dispatched successfully

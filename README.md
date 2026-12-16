@@ -6,7 +6,7 @@
 
 ## 安装
 
-- Android 8.0+，`arm64-v8a`。适配微信 `com.tencent.mm` **8.0.80（3220）**，仅 Android 主用户的微信主进程，不支持 QQ 或应用分身。
+- Android 8.0+，`arm64-v8a`。适配微信 `com.tencent.mm` **8.0.81（3240）**，仅 Android 主用户的微信主进程，不支持 QQ 或应用分身。
 - 按 [Zygisk Next 官方说明](https://github.com/Dr-TSNG/ZygiskNext) 安装并启用；若使用 Magisk，关闭内置 Zygisk。若启用了 Zygisk Next 的强制排除策略，确保该策略允许微信加载应用模块。
 
 从 [GitHub Releases](https://github.com/araea/satori-wx/releases) 下载模块 ZIP，在 root 管理器中刷入并重启。打开微信登录；在支持模块 WebUI 的管理器中打开「知言」，确认总开关已开启并查看连接状态。无需单独安装知言 APK。
@@ -42,7 +42,7 @@ HTTP 请求带 `Authorization: Bearer <token>`；账号类接口另带 `Satori-P
 
 ## 限制 / 风险
 
-- 发送、撤回、群管理依赖微信内部接口，随客户端改版可能失效。内置 8.0.80 的符号表；其他版本仅尝试从安装包推导，不保证兼容。发送无法解析时 `send.state` 为 `incompatible`。
+- 发送、撤回、群管理依赖微信内部接口，随客户端改版可能失效。仅对 8.0.81（3240）启用写入。其他版本停止派发，探测确认后 `send.state` 为 `incompatible`。符号校验移到构建阶段，微信进程内不再扫描 APK。
 - 收到的图片多半只有缩略图，原图是微信私有的 `wxgf` 容器。语音是 SILK，不转码。
 - 好友/入群申请可以读（`internal/request.list` 与对应事件），approve / 删除好友未实现；微信没有对应概念的方法列在 `capabilities.unsupported`。
 - 微信被系统冻结时，回环端口能握手但不响应，客户端挂起至超时。root 侧 `wxguard` 默认负责解冻。
@@ -52,7 +52,7 @@ HTTP 请求带 `Authorization: Bearer <token>`；账号类接口另带 `Satori-P
 
 ## 性能
 
-`message.create` 在独立 worker 上执行，慢发送不阻塞 WebSocket、状态接口和其它客户端请求。实测数据、容量上限与复验命令见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
+消息库就绪后立即监听新消息。文件走微信的独立文件任务，按会话、文件名和新增记录确认消息 ID。`message.create` 在独立 worker 上执行，慢发送不阻塞 WebSocket、状态接口和其它客户端请求。实测数据、容量上限与复验命令见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
 
 ## 链接
 

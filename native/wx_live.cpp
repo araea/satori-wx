@@ -35,11 +35,11 @@ struct Live {
 
 // Shared with the RPC backend; set once the store is opened.
 Store *g_live_store = nullptr;
-volatile long long g_live_emitted = 0;
+long long g_live_emitted = 0;
 Scanner *g_live_scanner = nullptr;
 int g_live_login_sn = 0;
-volatile bool g_live_watching = false;
-volatile long long g_live_wakes = 0;
+bool g_live_watching = false;
+long long g_live_wakes = 0;
 
 // How the poller learns that WeChat wrote something. A change notice on the database directory
 // wakes it within milliseconds; the timeouts below only cover a notice that never comes.
@@ -60,7 +60,7 @@ bool Emit(void *context, const char *event) {
     const bool published = Publish(live->bus, event);
     if (published) {
         ++live->emitted;
-        g_live_emitted = live->emitted;
+        __atomic_store_n(&g_live_emitted, live->emitted, __ATOMIC_RELAXED);
     }
     return published;
 }
@@ -177,6 +177,7 @@ bool TryOpen(Live *live, Store **out) {
         return false;
     }
     Log(live->app_data, "opened: compat=%d len=%d watermark=%lld", spec.version, spec.size, watermark);
+    live->watermark = watermark;
     *out = store;
     return true;
 }
@@ -211,31 +212,29 @@ void *Loop(void *argument) {
         nanosleep(&second, nullptr);
     }
     Log(live->app_data, "login_count=%d", g_login_count);
-    g_live_store = live->store;
-    g_live_login_sn = live->login_sn;
-    // Emit only new rows: history comes from message.list, which reads the database directly.
-    live->watermark = StoreWatermark(live->store);
+    // Use the validated watermark from TryOpen. A second read here used to skip rows
+    // committed while login was settling, or replay history on a transient read failure.
     Log(live->app_data, "polling from watermark=%lld", live->watermark);
-    const timespec grace{5, 0};
-    nanosleep(&grace, nullptr);
-    // Recalls, group roster changes and friendships have no row of their own to poll; the scanner
-    // snapshots them now (announcing nothing for what already exists) and diffs on every pass.
+    const int watch = WatchOpen(live->database);
     Scanner *scanner = CreateScanner(live->store, live->login_sn);
     g_live_scanner = scanner;
-    const int watch = WatchOpen(live->database);
     g_live_watching = watch >= 0;
+    g_live_login_sn = live->login_sn;
+    // No caller may dispatch a send before the initial watermark and watch are in place.
+    __atomic_store_n(&g_live_store, live->store, __ATOMIC_RELEASE);
     if (watch >= 0)
         Log(live->app_data, "watching %s for writes", live->database);
     else
         Log(live->app_data, "inotify unavailable: polling every %d ms", kNoWatchMs);
-    long long last_scan = MonotonicMs();
+    // Only the first roster snapshot needs a startup grace period. Deliver messages now.
+    long long next_scan = MonotonicMs() + 5000;
     long long last_poll = 0;
     long long tail_at[kTails] = {};
     long long logged = -1;
     for (;;) {
-        if (scanner && MonotonicMs() - last_scan >= kScanEveryMs) {
+        if (scanner && MonotonicMs() >= next_scan) {
             ScannerStep(scanner, Emit, live, RealtimeMs());
-            last_scan = MonotonicMs();
+            next_scan = MonotonicMs() + kScanEveryMs;
         }
         last_poll = MonotonicMs();
         bool more = false;
@@ -247,11 +246,11 @@ void *Loop(void *argument) {
         // A full batch means a burst is still being read; do not make it wait for the next tick.
         if (more) continue;
         long long deadline = last_poll + (watch >= 0 ? kFallbackMs : kNoWatchMs);
-        if (scanner && last_scan + kScanEveryMs < deadline) deadline = last_scan + kScanEveryMs;
+        if (scanner && next_scan < deadline) deadline = next_scan;
         for (long long due : tail_at)
             if (due && due < deadline) deadline = due;
         if (WatchWait(watch, deadline - MonotonicMs())) {
-            g_live_wakes = g_live_wakes + 1;
+            __atomic_fetch_add(&g_live_wakes, 1LL, __ATOMIC_RELAXED);
             const long long woke = MonotonicMs();
             for (int i = 0; i < kTails; ++i) tail_at[i] = woke + kTailMs[i];
             // Coalesce a write burst: at most one read per kMinGapMs.
@@ -281,15 +280,18 @@ bool StartLiveStore(const char *app_data_dir, EventBus *bus, int login_sn) {
     return true;
 }
 
-Store *LiveStore() { return g_live_store; }
+Store *LiveStore() { return __atomic_load_n(&g_live_store, __ATOMIC_ACQUIRE); }
 void LiveStatsGet(LiveStats *stats) {
     if (!stats) return;
-    stats->open = g_live_store != nullptr;
-    stats->emitted = g_live_emitted;
+    *stats = {};
+    Store *store = LiveStore();
+    if (!store) return;
+    stats->open = true;
+    stats->emitted = __atomic_load_n(&g_live_emitted, __ATOMIC_RELAXED);
     stats->watching = g_live_watching;
-    stats->wakes = g_live_wakes;
-    stats->skipped = StoreSkipped(g_live_store);
+    stats->wakes = __atomic_load_n(&g_live_wakes, __ATOMIC_RELAXED);
+    stats->skipped = StoreSkipped(store);
     stats->dropped = ScannerDropped(g_live_scanner);
 }
-int LiveLoginSn() { return g_live_login_sn; }
+int LiveLoginSn() { return LiveStore() ? g_live_login_sn : 0; }
 } // namespace satori

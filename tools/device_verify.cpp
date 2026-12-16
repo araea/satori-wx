@@ -151,7 +151,6 @@ bool Check(const satori::Config &config, bool soak, bool expect_login) {
         return false;
     }
     bool have_login = false;
-    char login_id[96] = {};
     int login_status = -1;
     for (const cJSON *p = logins->child; p; p = p->next) {
         const cJSON *platform = cJSON_GetObjectItemCaseSensitive(p, "platform");
@@ -161,14 +160,13 @@ bool Check(const satori::Config &config, bool soak, bool expect_login) {
         if (cJSON_IsString(platform) && !strcmp(platform->valuestring, "wechat") && cJSON_IsString(id) &&
             *id->valuestring) {
             have_login = true;
-            snprintf(login_id, sizeof(login_id), "%s", id->valuestring);
             login_status = cJSON_IsNumber(status) ? status->valueint : -1;
             break;
         }
     }
     printf("PASS http_meta logins=%d\n", cJSON_GetArraySize(logins));
     if (have_login)
-        printf("PASS account_identity user=%s status=%d\n", login_id, login_status);
+        printf("PASS account_identity status=%d\n", login_status);
     else if (expect_login) {
         cJSON_Delete(meta);
         puts("FAIL account_identity");
@@ -202,6 +200,11 @@ bool Check(const satori::Config &config, bool soak, bool expect_login) {
         if (soak && i) sleep(10);
         ok = Frame(fd, "{\"op\":1}");
         cJSON *pong = ok ? Receive(fd) : nullptr;
+        // A live client can receive events between heartbeats.
+        for (int n = 0; n < 256 && Op(pong, 0); ++n) {
+            cJSON_Delete(pong);
+            pong = Receive(fd);
+        }
         ok = Op(pong, 2);
         cJSON_Delete(pong);
     }
@@ -220,7 +223,7 @@ bool Check(const satori::Config &config, bool soak, bool expect_login) {
     }
     printf("PASS websocket_ready_heartbeat stable_seconds=%d\n", soak ? 40 : 0);
     if (have_login)
-        printf("VERDICT: PASS native_protocol_live + wechat_identity user=%s; message backend unavailable\n", login_id);
+        puts("VERDICT: PASS native_protocol_live + wechat_identity");
     else
         puts("VERDICT: PASS native_protocol_live; no wechat identity in snapshot");
     return true;

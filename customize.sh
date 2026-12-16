@@ -8,7 +8,7 @@ if [ ! -f /data/adb/modules/zygisksu/module.prop ] &&
    [ ! -f /data/adb/modules_update/zygisksu/module.prop ]; then
     ui_print "提示：未检测到 Zygisk Next；安装并启用后再重启。"
 fi
-ui_print "知言：安装微信 8.0.80 原生 Satori 服务端"
+ui_print "知言：安装微信 8.0.81 原生 Satori 服务端"
 old_config=/data/adb/modules/satori_wx/satori-wx.conf
 if [ -f "$old_config" ]; then
     cp "$old_config" "$MODPATH/satori-wx.conf" || abort "无法保留配置"

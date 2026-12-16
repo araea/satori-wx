@@ -24,6 +24,9 @@ void StoreInvalidateCaches(Store *store);
 const char *StoreError(Store *store);
 // The account's own wxid, used as the author of outgoing messages. Never null.
 const char *StoreSelfId(Store *store);
+const char *StoreAccountDir(Store *store);
+// Match only a new file in this conversation, never a quote or a concurrent differently named file.
+bool StoreFindSentFile(Store *store, const char *talker, long long since, const char *title, long long *local_id);
 // Highest message rowid, or -1 when it cannot be read.
 long long StoreWatermark(Store *store);
 // Who wrote a row this account sent: this module (message.create) or a person typing in WeChat

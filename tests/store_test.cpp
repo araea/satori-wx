@@ -784,6 +784,27 @@ int main() {
         cJSON_Delete(late_event);
     }
 
+    {
+        auto *writer = satori::WcdbOpenEx(library, path, nullptr, 0, 0, 0, 0, 0);
+        Check(
+            Exec(
+                writer,
+                "INSERT INTO message(msgId,type,isSend,createTime,talker,content) VALUES"
+                "(9700,1090519089,1,1,'to','<msg><appmsg><title>a&amp;b</title><type>6</type></appmsg></msg>'),"
+                "(9701,1090519089,0,1,'to','<msg><appmsg><title>a&amp;b</title><type>6</type></appmsg></msg>'),"
+                "(9702,1090519089,1,1,'other','<msg><appmsg><title>a&amp;b</title><type>6</type></appmsg></msg>'),"
+                "(9703,1090519089,1,1,'to','<msg><appmsg><title>diff</title><type>6</type></appmsg></msg>'),"
+                "(9704,49,1,1,'to','<msg><appmsg><title>a&amp;b</title><type>57</type></appmsg></msg>'),"
+                "(9705,1090519089,1,1,'to','<msg><appmsg><title><![CDATA[a&b]]></title><type>6</type></appmsg></msg>')"),
+            "file confirmation fixture");
+        satori::WcdbClose(writer);
+        long long id = 0;
+        Check(satori::StoreFindSentFile(store, "to", 9700, "a&b", &id) && id == 9705,
+              "only a matching new outgoing file confirms the asynchronous task");
+        Check(!satori::StoreFindSentFile(store, "to", 9705, "a&b", &id) &&
+                  !satori::StoreFindSentFile(store, "to", -1, "a&b", &id),
+              "no stale file id on timeout or failed watermark");
+    }
     satori::DestroyStore(store);
     char cleanup[600];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", directory);
