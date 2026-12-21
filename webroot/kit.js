@@ -1,5 +1,5 @@
-// 模块管理页的共用部件（satori-qq 与 satori-wx 逐字相同）：root 调用、列表与开关、提示条与对话框、更新流程。
-// 所有 root 动作都经模块自带的 ctl.sh，界面这边只拼参数、不拼脚本。
+// 知言管理页的共用部件：root 调用、列表与开关、提示条与对话框、更新流程。
+// 设计语言：Material 3 Expressive —— 大圆角、色调容器、语义色角色、弹簧与强调缓动。
 import { ICONS } from './icons.js';
 
 export const MODULE_ID = document.documentElement.dataset.module;
@@ -100,20 +100,39 @@ export function h(tag, props = {}, ...kids) {
   return el;
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
 export function icon(name, cls = '') {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 -960 960 960');
   svg.setAttribute('class', `icon ${cls}`.trim());
   svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  path.setAttribute('d', ICONS[name] || '');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', ICONS[name] || ICONS.info);
   svg.append(path);
+  return svg;
+}
+
+/** 知言品牌标：素材里的曲线符号，放在主色圆角容器里。 */
+export function appLogo() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '18 18 72 72');
+  svg.setAttribute('class', 'logo');
+  svg.setAttribute('aria-hidden', 'true');
+  const bg = document.createElementNS(SVG_NS, 'rect');
+  bg.setAttribute('x', '18'); bg.setAttribute('y', '18');
+  bg.setAttribute('width', '72'); bg.setAttribute('height', '72');
+  bg.setAttribute('rx', '22'); bg.setAttribute('class', 'logo-bg');
+  const line = document.createElementNS(SVG_NS, 'path');
+  line.setAttribute('class', 'logo-line');
+  line.setAttribute('d', 'M73.57 37.96C70.01 34.22 63.7 32.47 57.67 33.56C51.65 34.64 47.14 38.33 46.33 42.86C45.52 47.38 48.56 51.8 54 54C59.44 56.2 62.48 60.62 61.67 65.14C60.86 69.67 56.35 73.36 50.33 74.44C44.3 75.53 37.99 73.78 34.43 70.04');
+  svg.append(bg, line);
   return svg;
 }
 
 /** 只在文字真的变了时才改，轮询不会让读屏器反复朗读。 */
 export function setText(el, text) {
-  if (el.textContent !== text) el.textContent = text;
+  if (el && el.textContent !== text) el.textContent = text;
 }
 
 export const section = (title, id) => h('h2', { class: 'section-title', text: title, id, tabindex: id ? '-1' : null });
@@ -131,7 +150,7 @@ function rowApi(el, parts) {
   return {
     el,
     title(t) { setText(parts.headline, t); return this; },
-    sub(t) { setText(parts.supporting, t); parts.supporting.hidden = !t; return this; },
+    sub(t) { setText(parts.supporting, t || ''); parts.supporting.hidden = !t; return this; },
     lead(name, tone) {
       if (!parts.lead) return this;
       if (parts.lead.dataset.icon !== name) {
@@ -141,7 +160,13 @@ function rowApi(el, parts) {
       parts.lead.className = `lead ${tone || ''}`.trim();
       return this;
     },
-    disabled(off) { el.classList.toggle('disabled', !!off); if ('disabled' in el) el.disabled = !!off; return this; },
+    disabled(off) {
+      const on = !!off;
+      el.classList.toggle('disabled', on);
+      el.setAttribute('aria-disabled', String(on));
+      if ('disabled' in el) el.disabled = on;
+      return this;
+    },
   };
 }
 
@@ -165,28 +190,42 @@ export function switchItem(opts) {
   input.addEventListener('change', () => opts.onChange && opts.onChange(input.checked));
   const api = rowApi(el, parts);
   api.checked = (v) => { input.checked = !!v; return api; };
-  api.disabled = (off) => { input.disabled = !!off; el.classList.toggle('disabled', !!off); return api; };
+  api.disabled = (off) => { input.disabled = !!off; el.classList.toggle('disabled', !!off); el.setAttribute('aria-disabled', String(!!off)); return api; };
   api.sub(opts.sub || '');
   return api;
 }
 
 export function button(label, kind, onClick, iconName) {
-  return h('button', { class: `btn ${kind}`, type: 'button', onclick: onClick }, iconName ? icon(iconName) : null, label);
+  return h('button', { class: `btn ${kind}`, type: 'button', onclick: onClick },
+    iconName ? icon(iconName) : null, h('span', { text: label }));
 }
 
 export function iconButton(name, label, onClick) {
   return h('button', { class: 'icon-btn', type: 'button', 'aria-label': label, title: label, onclick: onClick }, icon(name));
 }
 
-/** 状态卡片：语调决定容器色与图标，文字本身必须已经说清状态。 */
-export function hero(label) {
-  const glyph = h('span');
+export function barButton(label, iconName, onClick) {
+  return h('button', { class: 'bar-btn', type: 'button', 'aria-label': label, title: label, onclick: onClick },
+    icon(iconName), h('span', { text: label }));
+}
+
+/** 状态卡片：左结论、右事实，宽屏两栏并排，窄屏自然堆叠。 */
+export function hero(label, options = {}) {
+  const glyph = h('span', { class: 'glyph' });
+  const eyebrow = h('span', { class: 'eyebrow', text: label });
   const title = h('h3', { 'aria-live': 'polite', text: '正在检查' });
   const detail = h('p', { 'aria-live': 'polite' });
   const actions = h('div', { class: 'actions' });
-  const el = h('section', { class: 'hero neutral' }, h('div', { class: 'label' }, glyph, h('span', { text: label })), title, detail, actions);
+  const facts = (options.stats || []).map((stat) => {
+    const value = h('b', { text: '—' });
+    const el = h('div', { class: 'fact' }, h('span', { text: stat.label }), value);
+    return { el, value };
+  });
+  const el = h('section', { class: 'hero neutral' },
+    h('div', { class: 'hero-main' }, h('div', { class: 'label' }, glyph, eyebrow), title, detail, actions),
+    facts.length ? h('div', { class: 'hero-facts' }, facts.map((f) => f.el)) : null);
   const glyphs = { neutral: 'info', success: 'ok', warning: 'pending', error: 'error' };
-  let key = '';
+  let actionKey = '';
   return {
     el,
     set({ tone, title: t, detail: d, actions: list = [] }) {
@@ -197,33 +236,98 @@ export function hero(label) {
       }
       setText(title, t);
       setText(detail, d || '');
-      const next = list.map((a) => a.label).join('|');
-      if (next !== key) {
-        key = next;
-        actions.replaceChildren(...list.map((a, i) => button(a.label, i === 0 ? 'filled' : 'text', a.run)));
+      const key = list.map((a) => `${a.label}|${a.icon || ''}|${a.kind || ''}`).join('|');
+      if (key !== actionKey) {
+        actionKey = key;
+        actions.replaceChildren(...list.map((a, i) => button(a.label, a.kind || (i === 0 ? 'filled' : 'tonal'), a.run, a.icon)));
       }
+    },
+    setStat(i, text) {
+      if (facts[i]) setText(facts[i].value, String(text));
     },
   };
 }
 
-/** 定义列表：标签与值一一对应。 */
+const STEP_ICON = { ok: 'ok', wait: 'wait', fail: 'error', info: 'info' };
+
+/** 多步链路：桌面横排、窄屏紧凑列表，语义色与图标同时表达状态。 */
+export function stepper(items) {
+  const rows = items.map((it) => {
+    const titleText = typeof it === 'string' ? it : (it.title || '');
+    const iconSlot = h('span', { class: 'step-icon' });
+    const title = h('b', { text: titleText });
+    const sub = h('span', { class: 'step-sub', text: '检查中' });
+    const el = h('li', { class: 'step info', 'data-tone': 'info' },
+      iconSlot, h('span', { class: 'step-text' }, title, sub));
+    return { el, iconSlot, title, sub };
+  });
+  const el = h('ol', { class: 'chain' }, rows.map((r) => r.el));
+  return {
+    el,
+    set(list) {
+      list.forEach((it, i) => {
+        const n = rows[i];
+        if (!n) return;
+        const tone = ['ok', 'wait', 'fail', 'info'].includes(it.tone) ? it.tone : 'info';
+        if (n.el.dataset.tone !== tone) {
+          n.el.className = `step ${tone}`;
+          n.el.dataset.tone = tone;
+          n.iconSlot.replaceChildren(icon(STEP_ICON[tone]));
+        }
+        setText(n.title, it.title || n.title.textContent);
+        setText(n.sub, it.sub || '');
+      });
+    },
+  };
+}
+
+/** 定义列表：标签与值一一对应，带语义色点，宽屏自动排成两列。 */
 export function dataList(labels) {
-  const values = labels.map(() => h('dd', { text: '—' }));
-  const el = h('dl', { class: 'data' }, labels.map((l, i) => h('div', {}, h('dt', { text: l }), values[i])));
-  return { el, set(list) { list.forEach((v, i) => setText(values[i], v)); } };
+  const items = labels.map((l) => (typeof l === 'string' ? { label: l } : l));
+  const dots = items.map(() => h('span', { class: 'diag-dot neutral' }));
+  const values = items.map(() => h('dd', { text: '—' }));
+  const rows = items.map((it, i) => h('div', { class: 'diag-row' },
+    h('dt', {}, dots[i], h('span', { text: it.label })), values[i]));
+  const el = h('dl', { class: 'data compact' }, rows);
+  return {
+    el,
+    set(list, tones = []) {
+      list.forEach((v, i) => {
+        if (values[i]) setText(values[i], v);
+        if (dots[i]) dots[i].className = `diag-dot ${tones[i] || 'neutral'}`;
+      });
+    },
+  };
 }
 
 let snackTimer = 0;
-export function snack(message) {
-  let bar = document.querySelector('.snackbar');
-  if (!bar) {
-    bar = h('div', { class: 'snackbar', role: 'status' });
-    document.body.append(bar);
+let snackBar = null;
+export function snack(message, action) {
+  if (!snackBar) {
+    snackBar = {
+      text: h('span', { class: 'snack-text' }),
+      btn: h('button', { class: 'snack-action', type: 'button' }),
+    };
+    snackBar.el = h('div', { class: 'snackbar', role: 'status' }, snackBar.text, snackBar.btn);
+    document.body.append(snackBar.el);
   }
-  bar.textContent = message;
+  const bar = snackBar.el;
+  setText(snackBar.text, message);
+  if (action && action.label) {
+    snackBar.btn.hidden = false;
+    setText(snackBar.btn, action.label);
+    snackBar.btn.onclick = () => {
+      bar.classList.remove('show');
+      clearTimeout(snackTimer);
+      if (action.run) action.run();
+    };
+  } else {
+    snackBar.btn.hidden = true;
+    snackBar.btn.onclick = null;
+  }
   bar.classList.add('show');
   clearTimeout(snackTimer);
-  snackTimer = setTimeout(() => bar.classList.remove('show'), 3200);
+  snackTimer = setTimeout(() => bar.classList.remove('show'), action ? 5600 : 3400);
 }
 
 export function confirmDialog({ title, body, ok = '确定', danger = false }) {
@@ -236,14 +340,16 @@ export function confirmDialog({ title, body, ok = '确定', danger = false }) {
     };
     const cancel = button('取消', 'text', () => done(false));
     const accept = button(ok, danger ? 'danger' : 'filled', () => done(true));
+    const focusables = [cancel, accept];
     const scrim = h('div', {
       class: 'scrim',
       onclick: (e) => e.target === scrim && done(false),
       onkeydown: (e) => {
-        if (e.key === 'Escape') done(false);
+        if (e.key === 'Escape') { e.preventDefault(); done(false); }
         if (e.key === 'Tab') {
           e.preventDefault();
-          (document.activeElement === cancel ? accept : cancel).focus();
+          const next = focusables[(focusables.indexOf(document.activeElement) + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length];
+          next.focus();
         }
       },
     }, h('div', { class: 'dialog', role: 'alertdialog', 'aria-modal': 'true',
@@ -269,20 +375,18 @@ export async function copy(text, what) {
     area.remove();
   }
   snack(ok ? `已复制${what}` : `没能复制${what}`);
+  return ok;
 }
 
-/** 直接到常用分组。跨过长表单时不弹出键盘，读屏焦点跟随标题。 */
-export function topBar(title, client, refresh) {
-  const jump = (glyph, label, id) => iconButton(glyph, label, () => {
-    const target = document.getElementById(id);
-    target.focus({ preventScroll: true });
-    target.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-  });
+/** 顶栏：品牌、实时状态胶囊（点击看诊断）、常用跳转与刷新。 */
+export function topBar(title, subtitle, statusNode, actions = []) {
   const el = h('header', { class: 'bar' },
-    h('div', { class: 'bar-content' }, h('div', { class: 'brand' },
-      h('h1', { text: title }), h('span', { text: `${client} · Satori` })),
-      jump('settings', '连接设置', 'connection'), jump('update', '检查更新', 'updates'), refresh));
-  addEventListener('scroll', () => el.classList.toggle('lifted', scrollY > 8), { passive: true });
+    h('div', { class: 'bar-content' },
+      h('div', { class: 'brand' }, appLogo(),
+        h('div', { class: 'brand-text' }, h('h1', { text: title }), h('span', { class: 'sub', text: subtitle }))),
+      statusNode,
+      h('div', { class: 'bar-actions' }, actions)));
+  addEventListener('scroll', () => el.classList.toggle('lifted', scrollY > 6), { passive: true });
   return el;
 }
 
@@ -342,7 +446,7 @@ function validRelease(m) {
   if (!m || !Number.isSafeInteger(m.versionCode) || m.versionCode <= 0 || typeof m.version !== 'string'
       || !/^[0-9a-f]{64}$/.test(m.sha256 || '') || !Number.isSafeInteger(m.size) || m.size < 1) return false;
   const wx = MODULE_ID === 'satori_wx';
-  if (!(wx ? /^v\d+\.\d+\.\d+$/ : /^\d+\.\d+\.\d+$/).test(m.version)) return false;
+  if (!(wx ? /^v\d+\.\d+\.\d+$/.test(m.version) : /^\d+\.\d+\.\d+$/.test(m.version))) return false;
   const tag = wx ? m.version : `${m.versionCode}-${m.version}`;
   const file = wx ? `satori-wx-server-${tag}.zip` : 'SatoriQQ-module.zip';
   const repo = wx ? 'satori-wx' : 'satori-qq';
@@ -350,18 +454,22 @@ function validRelease(m) {
 }
 
 /** 返回页首的更新与重启卡、检查行和随设备状态刷新的 sync。 */
-export function updates(name, refresh) {
-  const state = { installed: '', code: 0, staged: '', stagedCode: 0, manifest: null, source: '', checking: false, installing: false, error: '', checkedAt: Number(pref('checkedAt')) || 0 };
+export function updates(name, refresh, onChange) {
+  const state = { installed: '', code: 0, staged: '', stagedCode: 0, manifest: null, source: '',
+    checking: false, installing: false, error: '', checkedAt: Number(pref('checkedAt')) || 0 };
 
   const updTitle = h('h2');
   const updBody = h('p');
   const updNotes = h('div', { class: 'notes' });
   const details = h('details', { class: 'release-notes' }, h('summary', { text: '更新内容' }), updNotes);
   const updAction = button('更新', 'filled', install, 'download');
-  const updCard = h('section', { class: 'card', hidden: true }, updTitle, updBody, details, h('div', { class: 'row' }, updAction));
+  const updCard = h('section', { class: 'card update', hidden: true },
+    h('span', { class: 'card-kicker', text: '发现新版本' }), updTitle, updBody, details,
+    h('div', { class: 'row' }, updAction));
 
   const bootBody = h('p');
-  const bootCard = h('section', { class: 'card', hidden: true }, h('h2', { text: '重启手机后生效' }), bootBody,
+  const bootCard = h('section', { class: 'card boot', hidden: true },
+    h('span', { class: 'card-kicker', text: '等待重启手机' }), h('h2', { text: '重启手机后生效' }), bootBody,
     h('div', { class: 'row' }, button('立即重启', 'filled', reboot, 'restart')));
 
   const checkRow = item({ icon: 'update', title: '检查更新', onClick: () => check(true) });
@@ -383,7 +491,7 @@ export function updates(name, refresh) {
       details.hidden = !m.notes;
       setText(updNotes, cleanNotes(m.notes));
       updAction.disabled = state.installing || state.checking;
-      updAction.lastChild.textContent = state.installing ? '正在更新…' : '更新';
+      setText(updAction.lastChild, state.installing ? '正在更新…' : '更新');
     }
     bootCard.hidden = !state.staged;
     setText(bootBody, `${name} ${state.staged} 已经装好，重启手机后替换正在运行的 ${state.installed}。`);
@@ -398,6 +506,7 @@ export function updates(name, refresh) {
     checkRow.sub(sub).disabled(state.checking || state.installing);
     checkRow.el.setAttribute('aria-busy', String(state.checking));
     autoRow.checked(pref('auto') !== '0');
+    if (onChange) onChange();
   }
 
   async function check(manual) {
@@ -425,6 +534,7 @@ export function updates(name, refresh) {
     } catch (error) {
       state.error = error.message || '无法检查更新';
       pref('failedAt', Date.now());
+      if (manual) snack(`检查更新失败：${state.error}`);
     } finally {
       state.checking = false;
       render();

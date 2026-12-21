@@ -4,31 +4,56 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#006A71" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0B1516" media="(prefers-color-scheme: dark)">
   <title>知言</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='18 18 72 72'%3E%3Crect x='18' y='18' width='72' height='72' rx='22' fill='%23006A71'/%3E%3Cpath fill='none' stroke='%23FFFFFF' stroke-width='12.39' stroke-linecap='round' stroke-linejoin='round' d='M73.57 37.96C70.01 34.22 63.7 32.47 57.67 33.56C51.65 34.64 47.14 38.33 46.33 42.86C45.52 47.38 48.56 51.8 54 54C59.44 56.2 62.48 60.62 61.67 65.14C60.86 69.67 56.35 73.36 50.33 74.44C44.3 75.53 37.99 73.78 34.43 70.04'/%3E%3C/svg%3E">
   <!-- 管理器提供的窗口安全区（--window-inset-top / --window-inset-bottom）。 -->
   <link rel="stylesheet" href="/internal/insets.css">
   <style>
-    /* 配色：种子 #00838F 生成的 M3 令牌，与原知言应用的 tokens.xml 相同。 */
+    /* Material 3 Expressive 令牌：知言品牌青（种子 #006A71）+ 暖杏 tertiary 的浅 / 深双色角色。 */
     :root {
-      --primary: #1B6871; --on-primary: #EAFCFF; --primary-container: #A9EEF8; --on-primary-container: #005B63;
-      --secondary-container: #CDE7EB; --on-secondary-container: #3D5659;
-      --error: #A83836; --on-error: #FFF7F6; --error-container: #FA746F; --on-error-container: #6E0A12;
-      --success: #286A56; --success-container: #AEF0D6; --on-success-container: #175C49;
-      --warning: #6D5E1C; --warning-container: #F7E292; --on-warning-container: #5F510F;
-      --surface: #F6FAFB; --surface-container: #E7EFF0; --surface-container-high: #E1EAEB; --surface-container-highest: #DAE4E6;
-      --on-surface: #2A3436; --on-surface-variant: #576162; --outline: #727D7E; --outline-variant: #A9B4B5;
-      --inverse-surface: #0A0F10; --inverse-on-surface: #999E9E; --state: rgb(42 52 54 / .1);
+      --primary: #006A71; --on-primary: #FFFFFF;
+      --primary-container: #9CF0F7; --on-primary-container: #002023;
+      --secondary: #4A6366; --on-secondary: #FFFFFF;
+      --secondary-container: #CCE7EB; --on-secondary-container: #051F22;
+      --tertiary: #8B5000; --on-tertiary: #FFFFFF;
+      --tertiary-container: #FFDDB7; --on-tertiary-container: #2C1600;
+      --error: #BA1A1A; --on-error: #FFFFFF;
+      --error-container: #FFDAD6; --on-error-container: #410002;
+      --success: #1C6B4A; --on-success: #FFFFFF;
+      --success-container: #A6F2CD; --on-success-container: #002114;
+      --warning: #735C00; --on-warning: #FFFFFF;
+      --warning-container: #FFE08B; --on-warning-container: #241A00;
+      --surface: #F4FAFB; --surface-dim: #D5DBDC; --surface-bright: #F4FAFB;
+      --surface-container-low: #EEF5F6; --surface-container: #E8EFF0;
+      --surface-container-high: #E2E9EA; --surface-container-highest: #DCE4E5;
+      --on-surface: #171D1E; --on-surface-variant: #3F484A;
+      --outline: #6F797A; --outline-variant: #BEC8C9;
+      --inverse-surface: #2B3233; --inverse-on-surface: #ECF2F2;
+      --scrim: rgb(0 0 0 / .32); --state: rgb(23 29 30 / .08);
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --primary: #9CCFD7; --on-primary: #0D474D; --primary-container: #265A60; --on-primary-container: #B8ECF4;
-        --secondary-container: #273F43; --on-secondary-container: #AAC4C8;
-        --error: #FA746F; --on-error: #490006; --error-container: #871F21; --on-error-container: #FF9993;
-        --success: #A0D1BD; --success-container: #2C5B4B; --on-success-container: #BCEED9;
-        --warning: #D7C688; --warning-container: #5E5220; --on-warning-container: #F5E3A3;
-        --surface: #0A0F10; --surface-container: #131B1C; --surface-container-high: #192122; --surface-container-highest: #1E2729;
-        --on-surface: #DDE7E9; --on-surface-variant: #A2ADAF; --outline: #6D7779; --outline-variant: #404A4B;
-        --inverse-surface: #F6FAFB; --inverse-on-surface: #515657; --state: rgb(221 231 233 / .1);
+        --primary: #80D4DE; --on-primary: #00363B;
+        --primary-container: #004F55; --on-primary-container: #9CF0F7;
+        --secondary: #B1CBD0; --on-secondary: #1C3437;
+        --secondary-container: #334B4E; --on-secondary-container: #CCE7EB;
+        --tertiary: #FFB877; --on-tertiary: #4A2800;
+        --tertiary-container: #683D00; --on-tertiary-container: #FFDDB7;
+        --error: #FFB4AB; --on-error: #690005;
+        --error-container: #93000A; --on-error-container: #FFDAD6;
+        --success: #8AD6B0; --on-success: #003825;
+        --success-container: #00513A; --on-success-container: #A6F2CD;
+        --warning: #E7C349; --on-warning: #3C2F00;
+        --warning-container: #5A4600; --on-warning-container: #FFE08B;
+        --surface: #0B1516; --surface-dim: #0B1516; --surface-bright: #313B3C;
+        --surface-container-low: #141D1E; --surface-container: #182223;
+        --surface-container-high: #222C2D; --surface-container-highest: #2D3738;
+        --on-surface: #DBE4E5; --on-surface-variant: #BEC8C9;
+        --outline: #889293; --outline-variant: #3F484A;
+        --inverse-surface: #DBE4E5; --inverse-on-surface: #2B3233;
+        --scrim: rgb(0 0 0 / .55); --state: rgb(219 228 229 / .10);
       }
     }
   </style>

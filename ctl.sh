@@ -6,6 +6,7 @@
 #   ctl.sh set-enabled 0|1        模块主开关；关闭时暂停看守，重新开启时恢复关闭前的看守
 #   ctl.sh guard start|stop       保活看守
 #   ctl.sh open | restart | app-settings    打开微信 / 重新启动微信 / 微信的应用详情
+#   ctl.sh notify-settings         打开微信的通知设置（权限与「知言服务状态」渠道）
 #   ctl.sh update-check [cloud] | update-install <url> <sha256> | reboot
 #   ctl.sh purge                  清掉微信目录里属于模块的东西（卸载模块前用）
 #
@@ -44,14 +45,19 @@ guard() { [ -f "$GUARD" ] || GUARD=$MODDIR/wxguard.sh; /system/bin/sh "$GUARD" "
 
 # 调服务：POST /v1/<路径>，打印正文，最后一行是 HTTP 状态码；连不上时 curl 的退出码记在 $FAIL。
 api() {
-    port=$(conf_key port); port=${port:-5601}
-    token=$(conf_key token)
+    if [ -n "${PROBE_PORT:-}" ]; then
+        port=$PROBE_PORT; token=$PROBE_TOKEN
+    else
+        port=$(conf_key port); port=${port:-5601}
+        token=$(conf_key token)
+    fi
     data=$2; [ -n "$data" ] || data='{}'
     curl --noproxy '*' -s -m 3 -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
         -d "$data" -w '\n%{http_code}' "http://127.0.0.1:$port/v1/$1" 2>/dev/null
 }
 
 probe() {
+    now=$(date +%s)
     [ -d "$M" ] && echo module=1
     [ -f "$M/disable" ] && echo disabled=1
     [ -f "$M/remove" ] && echo removing=1
@@ -64,11 +70,44 @@ probe() {
     fi
     [ -f "$CONF" ] && echo "conf=$(b64 < "$CONF")"
     [ -f "$FLAG" ] && echo "enabled=$(cat "$FLAG")"
-    if pm path "$PKG" >/dev/null 2>&1; then
-        echo installed=1
-        echo "wechat_version=$(dumpsys package "$PKG" | sed -n 's/^ *versionName=//p' | head -n 1)"
+    # 安装包版本 60 秒缓存：页面每 4 秒探测一次，dumpsys 不必跟着每一拍执行。
+    pv=""; pc=""; pt=0
+    if [ -r "$G/pkg.cache" ]; then
+        IFS='|' read -r pv pc pt < "$G/pkg.cache" 2>/dev/null || true
+        case "$pt" in ''|*[!0-9]*) pt=0 ;; esac
+        [ $((now - pt)) -lt 60 ] || { pv=""; pc=""; }
     fi
-    pid=$(pidof "$PKG" | cut -d ' ' -f 1)
+    if [ -z "$pv" ]; then
+        pkg_info=$(dumpsys package "$PKG" 2>/dev/null)
+        pv=$(printf '%s\n' "$pkg_info" | sed -n 's/^ *versionName=//p' | head -n 1)
+        pc=$(printf '%s\n' "$pkg_info" | sed -n 's/^ *versionCode=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        if [ -n "$pv" ]; then
+            mkdir -p "$G" 2>/dev/null
+            t="$G/.pkg.cache.$$"
+            printf '%s|%s|%s\n' "$pv" "$pc" "$now" > "$t" 2>/dev/null &&
+                mv -f "$t" "$G/pkg.cache" 2>/dev/null || rm -f "$t" 2>/dev/null
+        fi
+    fi
+    if [ -n "$pv" ]; then
+        echo installed=1
+        echo "wechat_version=$pv"
+        [ -n "$pc" ] && echo "wechat_version_code=$pc"
+    fi
+    echo "android_version=$(getprop ro.build.version.release 2>/dev/null)"
+    echo "android_sdk=$(getprop ro.build.version.sdk 2>/dev/null)"
+    # Zygisk Next 的已加载模块列表：当前进程里没有本模块时，服务必然起不来。
+    z=""
+    for p in /data/adb/zygisksu/modules_info /data/adb/ksu/log/modules_info; do
+        [ -r "$p" ] || continue
+        while read -r mname mrest; do
+            if [ "$mname" = "$ID" ]; then z=loaded; break; fi
+        done < "$p"
+        [ "$z" = loaded ] && break
+        z=missing
+    done
+    [ -n "$z" ] && echo "zygisk=$z"
+    if [ -f "$M/zygisk/arm64-v8a.so" ]; then echo so=1; else echo so=0; fi
+    pid=$(pidof "$PKG" 2>/dev/null); pid=${pid%% *}
     echo "pid=$pid"
     # ColorOS 的 Hans 等机制会用 cgroup freezer 冻住后台微信：进程还在，服务线程却停着。
     if [ -n "$pid" ]; then
@@ -80,12 +119,43 @@ probe() {
     sed -n 's/.*name="_auth_uin" value="\(-\{0,1\}[0-9]*\)".*/auth=\1/p' \
         "$DATA/shared_prefs/auth_info_key_prefs.xml" 2>/dev/null | head -n 1
     [ -f "$PUBLISHED" ] && echo "published=$(b64 < "$PUBLISHED")"
-    sed -n 's/^MODE=/guard=/p' "$G/guard.state" 2>/dev/null | head -n 1
-    sed -n 's/^REASON=/guard_reason=/p' "$G/guard.state" 2>/dev/null | head -n 1
+    if [ -r "$G/guard.state" ]; then
+        while IFS='=' read -r gk gv; do
+            case $gk in
+                MODE) echo "guard=$gv" ;;
+                REASON) echo "guard_reason=$gv" ;;
+            esac
+        done < "$G/guard.state"
+    fi
+    gp=""; read -r gp < "$G/guard.pid" 2>/dev/null || true
+    if [ -n "$gp" ] && [ -r "/proc/$gp/cmdline" ]; then
+        cmd=$(tr '\0' ' ' < "/proc/$gp/cmdline" 2>/dev/null)
+        case "$cmd" in *wxguard.sh*run*) echo guard_running=1 ;; esac
+    fi
     # pid 文件可能是旧的（进程号被别的进程用了）：认命令行里的 thaw-watch。
-    w=$(cat "$G/guard.thaw.pid" 2>/dev/null)
-    [ -n "$w" ] && grep -q thaw-watch /proc/$w/cmdline 2>/dev/null && echo guard_watch=1
+    w=""; read -r w < "$G/guard.thaw.pid" 2>/dev/null || true
+    if [ -n "$w" ] && [ -r "/proc/$w/cmdline" ]; then
+        cmd=$(tr '\0' ' ' < "/proc/$w/cmdline" 2>/dev/null)
+        case "$cmd" in *thaw-watch*) echo guard_watch=1 ;; esac
+    fi
+    if [ -r "$G/guard.restarts" ]; then
+        n=0
+        while read -r ts _; do
+            case "$ts" in ''|*[!0-9]*) continue ;; esac
+            [ "$ts" -gt $((now - 3600)) ] && n=$((n + 1))
+        done < "$G/guard.restarts"
+        echo "guard_restarts_1h=$n"
+    fi
     # 服务的实时应答：冻结时会超时，所以只等 3 秒。
+    PROBE_PORT=5601; PROBE_TOKEN=
+    if [ -r "$CONF" ]; then
+        while IFS='=' read -r ck cv; do
+            case $ck in
+                port) PROBE_PORT=$cv ;;
+                token) PROBE_TOKEN=$cv ;;
+            esac
+        done < "$CONF"
+    fi
     if [ -n "$pid" ] && [ -f "$CONF" ]; then
         out=$(api internal/status); rc=$?
         code=$(printf '%s' "$out" | tail -n 1)
@@ -97,7 +167,7 @@ probe() {
             [ "$(printf '%s' "$meta" | tail -n 1)" = 200 ] && printf '%s' "$meta" | sed '$d' | { printf 'meta='; b64; echo; }
         fi
     fi
-    echo "now=$(date +%s)"
+    echo "now=$now"
 }
 
 # 原子写入：先写同目录的临时文件、设好属主 0:0、权限 0600 与 module.prop 的 SELinux 上下文，再改名覆盖。
@@ -168,6 +238,12 @@ stealth() {
 open_app() {
     am start --user 0 -n $PKG/.ui.LauncherUI >/dev/null 2>&1 \
         || monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+}
+
+notify_settings() {
+    am start --user 0 -a android.settings.APP_NOTIFICATION_SETTINGS \
+        --es android.provider.extra.APP_PACKAGE "$PKG" >/dev/null 2>&1 \
+        || am start --user 0 -a android.settings.APPLICATION_DETAILS_SETTINGS -d "package:$PKG" >/dev/null 2>&1
 }
 
 # ---- 更新：云端仅托管静态副本。管理页验签后才会请求安装，命令行默认仍取 GitHub。 ----
@@ -243,15 +319,16 @@ case $1 in
     probe) probe ;;
     write-conf) write_conf "$2" ;;
     set-enabled) set_enabled "$2" ;;
-    guard) case $2 in start|stop) guard "$2" >/dev/null 2>&1 && echo ok=1 ;; *) exit 2 ;; esac ;;
+    guard) case $2 in start|stop|kill) guard "$2" >/dev/null 2>&1 && echo ok=1 ;; *) exit 2 ;; esac ;;
     stealth) stealth ;;
     open) open_app ;;
     # 配置只在微信主进程启动时读取：结束并重新打开是让新设置生效的唯一办法。
     restart) am force-stop $PKG; sleep 1; open_app ;;
     app-settings) am start --user 0 -a android.settings.APPLICATION_DETAILS_SETTINGS -d package:$PKG >/dev/null 2>&1 ;;
+    notify-settings) notify_settings ;;
     update-check) update_check "$2" ;;
     update-install) update_install "$2" "$3" ;;
     reboot) svc power reboot 2>/dev/null || reboot ;;
     purge) purge ;;
-    *) echo "usage: ctl.sh probe|write-conf|set-enabled|guard|stealth|open|restart|app-settings|update-check|update-install|purge|reboot" >&2; exit 2 ;;
+    *) echo "usage: ctl.sh probe|write-conf|set-enabled|guard|stealth|open|restart|app-settings|notify-settings|update-check|update-install|purge|reboot" >&2; exit 2 ;;
 esac
