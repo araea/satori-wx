@@ -9,7 +9,7 @@
 - Android 8.0+，`arm64-v8a`。适配微信 `com.tencent.mm` **8.0.81（3240）**，仅 Android 主用户的微信主进程，不支持 QQ 或应用分身。
 - 按 [Zygisk Next 官方说明](https://github.com/Dr-TSNG/ZygiskNext) 安装并启用；若使用 Magisk，关闭内置 Zygisk。若启用了 Zygisk Next 的强制排除策略，确保该策略允许微信加载应用模块。
 
-从 [GitHub Releases](https://github.com/araea/satori-wx/releases) 下载模块 ZIP，在 root 管理器中刷入并重启。打开微信登录；在支持模块 WebUI 的管理器中打开「知言」，确认总开关已开启并查看连接状态。无需单独安装知言 APK。
+从 [GitHub Releases](https://github.com/araea/satori-wx/releases) 下载模块 ZIP，在 root 管理器中刷入并重启（模块管理页检查更新时优先使用阿里云镜像，失败自动回退 GitHub）。打开微信登录；在支持模块 WebUI 的管理器中打开「知言」，确认总开关已开启并查看连接状态。无需单独安装知言 APK。
 
 安装器生成 256 位随机 token，写在 `/data/adb/modules/satori_wx/satori-wx.conf`：
 
