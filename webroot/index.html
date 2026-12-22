@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#006A71" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#F4FAFB" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0B1516" media="(prefers-color-scheme: dark)">
   <title>知言</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='18 18 72 72'%3E%3Crect x='18' y='18' width='72' height='72' rx='22' fill='%23006A71'/%3E%3Cpath fill='none' stroke='%23FFFFFF' stroke-width='12.39' stroke-linecap='round' stroke-linejoin='round' d='M73.57 37.96C70.01 34.22 63.7 32.47 57.67 33.56C51.65 34.64 47.14 38.33 46.33 42.86C45.52 47.38 48.56 51.8 54 54C59.44 56.2 62.48 60.62 61.67 65.14C60.86 69.67 56.35 73.36 50.33 74.44C44.3 75.53 37.99 73.78 34.43 70.04'/%3E%3C/svg%3E">
@@ -13,6 +13,7 @@
   <style>
     /* Material 3 Expressive 令牌：知言品牌青（种子 #006A71）+ 暖杏 tertiary 的浅 / 深双色角色。 */
     :root {
+      --brand: #006a67; --brand-end: #087d78; --accent: #d7fd96;
       --primary: #006A71; --on-primary: #FFFFFF;
       --primary-container: #9CF0F7; --on-primary-container: #002023;
       --secondary: #4A6366; --on-secondary: #FFFFFF;
@@ -64,5 +65,34 @@
   </script>
   <script type="module" src="app.js"></script>
 </head>
-<body></body>
+<body>
+  <template id="signal">
+    <svg class="signal" viewBox="0 0 204 132" aria-hidden="true">
+      <g fill="none" stroke="#8ceadd" stroke-width="1.4" opacity=".38">
+        <ellipse cx="103" cy="70" rx="103" ry="32" transform="rotate(-26 103 70)"/>
+        <ellipse cx="103" cy="70" rx="103" ry="21" transform="rotate(-26 103 70)"/>
+      </g>
+      <g transform="rotate(-10 87 58)">
+        <path d="M42 58a34 34 0 0 1 34-34h26a34 34 0 0 1 0 68H74l-17 10q-4 2-3-3l2-14A34 34 0 0 1 42 58" fill="#91f1df"/>
+        <path d="M57 63q6 19 21 25h24a30 30 0 0 0 30-30" fill="none" stroke="#c2ffe6" stroke-width="1.2"/>
+        <g fill="#00685f"><circle cx="68" cy="55" r="4.5"/><circle cx="86" cy="55" r="4.5"/><circle cx="104" cy="55" r="4.5"/></g>
+      </g>
+      <g transform="rotate(11 130 86)">
+        <path d="M91 84a26 26 0 0 1 26-26h21a26 26 0 1 1 0 52h-22a26 26 0 0 1-25-26Z" fill="#003735" opacity=".3" transform="translate(-4 2)"/>
+        <path d="M94 83a26 26 0 0 1 26-26h21a26 26 0 0 1 19 44l2 11q1 5-4 3l-13-6h-25a26 26 0 0 1-26-26" fill="#e4fb98"/>
+        <path d="M118 83l8 8 16-17" stroke="#2b6443" fill="none" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </g>
+      <path fill="#f3ffbe" d="M35 18q1 11 12 12-11 1-12 12-1-11-12-12 11-1 12-12m137 24q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8"/>
+      <circle cx="78" cy="116" r="3" fill="#83eddf"/><circle cx="156" cy="16" r="3.5" fill="#e4fb98"/>
+    </svg>
+  </template>
+  <p class="startup" role="status">正在打开管理页…</p>
+  <script>
+    // 老系统的 WebView 过旧或管理器未加载模块脚本时，给出可执行的恢复建议。
+    setTimeout(function () {
+      var el = document.querySelector('.startup');
+      if (el) el.textContent = '未能加载管理页。请更新 Android 系统 WebView，并从模块管理器重新打开。';
+    }, 5000);
+  </script>
+</body>
 </html>
