@@ -3,21 +3,46 @@
 set -euo pipefail
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 R=${SATORI_WX_ROOT:-$SCRIPT_DIR}
-OUT=${SATORI_WX_OUT:-$R/build}
+VERSION=$(sed -n 's/^version=//p' "$R/module.prop")
+CACHE_ROOT=${SATORI_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/araea}
+# Build output lives in the cache by default. Set SATORI_WX_OUT explicitly when a release job
+# needs a staging directory. This keeps APK/zip/object/log output out of the source checkout.
+OUT=${SATORI_WX_OUT:-$CACHE_ROOT/satori-wx/$VERSION}
 CXX=${CXX:-clang++}
 CC=${CC:-clang}
 if [ $# -ne 0 ]; then echo "usage: $0" >&2; exit 2; fi
 mkdir -p "$OUT"
 OUT=$(CDPATH='' cd -- "$OUT" && pwd)
-VERSION=$(sed -n 's/^version=//p' "$R/module.prop")
-WORK=$(mktemp -d "$OUT/.native-XXXXXX")
-trap 'rm -rf -- "$WORK"' EXIT
-mkdir -p "$WORK/module/zygisk"
+OBJ="$OUT/obj"
+mkdir -p "$OBJ"
 FLAGS=(-std=c++20 -O2 -fPIC -fvisibility=hidden -fno-exceptions -fno-rtti
        -fno-threadsafe-statics -nostdinc++ -nostdlib++ -Wall -Wextra -Werror
        -I "$R/native")
-"$CC" -std=c11 -O2 -fPIC -fvisibility=hidden -DCJSON_HIDE_SYMBOLS -DCJSON_NESTING_LIMIT=16 \
-    -c "$R/native/vendor/cjson/cJSON.c" -o "$WORK/cjson.o"
+FLAGS_KEY=$(printf '%q ' "$CXX" "${FLAGS[@]}" "$R" | sha256sum | awk '{print $1}')
+STAMP="$OBJ/.flags-$FLAGS_KEY"
+if [ ! -f "$STAMP" ]; then
+    find "$OBJ" -type f -delete
+    : > "$STAMP"
+fi
+WORK=$(mktemp -d "$OUT/.native-XXXXXX")
+trap 'rm -rf -- "$WORK"' EXIT
+mkdir -p "$WORK/module/zygisk"
+
+compile_cpp() {
+    local src="$1" obj="$OBJ/$(basename "$1" .cpp).o" dep="$OBJ/$(basename "$1" .cpp).d"
+    if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ] || { [ -f "$dep" ] && find "$R/native" -name '*.h' -newer "$obj" | grep -q .; }; then
+        "$CXX" "${FLAGS[@]}" -MMD -MF "$dep" -c "$src" -o "$obj"
+    fi
+    printf '%s\n' "$obj"
+}
+compile_cjson() {
+    local src="$R/native/vendor/cjson/cJSON.c" obj="$OBJ/cJSON.o"
+    if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ] || find "$R/native/vendor/cjson" -name '*.h' -newer "$obj" | grep -q .; then
+        "$CC" -std=c11 -O2 -fPIC -fvisibility=hidden -DCJSON_HIDE_SYMBOLS -DCJSON_NESTING_LIMIT=16 \
+            -MMD -MF "$OBJ/cJSON.d" -c "$src" -o "$obj"
+    fi
+    printf '%s\n' "$obj"
+}
 # 协议与服务端核心：模块、宿主侧自检与探针工具共用同一份源码。
 SERVER_CORE=(server protocol multipart upload_stream tempstore webhook stealth media)
 MODULE_ONLY=(
@@ -29,17 +54,26 @@ sources() {
     local name
     for name in "$@"; do printf '%s\n' "$R/native/$name.cpp"; done
 }
-mapfile -t CORE < <(sources "${SERVER_CORE[@]}")
-mapfile -t MODULE < <(sources "${MODULE_ONLY[@]}")
-"$CXX" "${FLAGS[@]}" -shared "${MODULE[@]}" "${CORE[@]}" "$WORK/cjson.o" \
+mapfile -t CORE_SRC < <(sources "${SERVER_CORE[@]}")
+mapfile -t MODULE_SRC < <(sources "${MODULE_ONLY[@]}")
+mapfile -t CORE < <(for src in "${CORE_SRC[@]}"; do compile_cpp "$src"; done)
+mapfile -t MODULE < <(for src in "${MODULE_SRC[@]}"; do compile_cpp "$src"; done)
+CJSON_OBJ=$(compile_cjson)
+"$CXX" "${FLAGS[@]}" -shared "${MODULE[@]}" "${CORE[@]}" "$CJSON_OBJ" \
     -Wl,--no-undefined,-z,relro,-z,now,-z,max-page-size=16384 \
     -Wl,--version-script="$R/native/zygisk.map" -llog -ldl \
     -o "$WORK/module/zygisk/arm64-v8a.so"
-"$CXX" "${FLAGS[@]}" "$R/tools/device_verify.cpp" "${CORE[@]}" "$WORK/cjson.o" -Wl,--no-undefined -o "$OUT/satori-wx-check"
-"$CXX" "${FLAGS[@]}" "$R/tools/account_probe.cpp" "$R/native/wx_account.cpp" "$R/native/protocol.cpp" \
-    "$R/native/wx_capabilities.cpp" "$R/native/media.cpp" "$WORK/cjson.o" -Wl,--no-undefined -o "$OUT/satori-wx-account"
-"$CXX" "${FLAGS[@]}" "$R/tools/wcdb_probe.cpp" "$R/native/wcdb.cpp" -Wl,--no-undefined -ldl -o "$OUT/satori-wx-wcdb"
-"$CXX" "${FLAGS[@]}" "$R/tools/wxnames_check.cpp" "$R/native/wx_derive.cpp" "$R/native/wx_dex.cpp" "$R/native/wx_names.cpp" \
+DEVICE_OBJ=$(compile_cpp "$R/tools/device_verify.cpp")
+ACCOUNT_OBJ=$(compile_cpp "$R/tools/account_probe.cpp")
+WCDB_PROBE_OBJ=$(compile_cpp "$R/tools/wcdb_probe.cpp")
+WXNAMES_OBJ=$(compile_cpp "$R/tools/wxnames_check.cpp")
+DERIVE_OBJ=$(compile_cpp "$R/native/wx_derive.cpp")
+DEX_OBJ=$(compile_cpp "$R/native/wx_dex.cpp")
+NAMES_OBJ=$(compile_cpp "$R/native/wx_names.cpp")
+"$CXX" "${FLAGS[@]}" "$DEVICE_OBJ" "${CORE[@]}" "$CJSON_OBJ" -Wl,--no-undefined -o "$OUT/satori-wx-check"
+"$CXX" "${FLAGS[@]}" "$ACCOUNT_OBJ" "$OBJ/wx_account.o" "$OBJ/protocol.o" "$OBJ/wx_capabilities.o" "$OBJ/media.o" "$CJSON_OBJ" -Wl,--no-undefined -o "$OUT/satori-wx-account"
+"$CXX" "${FLAGS[@]}" "$WCDB_PROBE_OBJ" "$OBJ/wcdb.o" -Wl,--no-undefined -ldl -o "$OUT/satori-wx-wcdb"
+"$CXX" "${FLAGS[@]}" "$WXNAMES_OBJ" "$DERIVE_OBJ" "$DEX_OBJ" "$NAMES_OBJ" \
     -Wl,--no-undefined -ldl -o "$OUT/wxnames_check"
 cp "$R/module.prop" "$R/customize.sh" "$R/service.sh" "$R/action.sh" "$R/uninstall.sh" "$R/ctl.sh" "$R/tools/wxguard.sh" "$WORK/module/"
 # Standard Zygisk app module, not a ZN service module. No system overlay.
