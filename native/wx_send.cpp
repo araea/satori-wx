@@ -66,6 +66,7 @@ jmethodID g_j0_get = nullptr;      // k(String,J)Le9;
 jfieldID g_e9_is_send = nullptr;   // field_isSend:I, 1 when the message was sent by this account
 long long g_recalled = 0;
 long long g_media = 0;
+long long g_unknown = 0;
 
 long long NowMs() {
     timespec ts{};
@@ -473,6 +474,12 @@ int ReflectDispatchScene(void *scene, void *do_scene, char *detail, size_t size)
     return net;
 }
 
+void SendNoteUnknown() {
+    pthread_mutex_lock(&g_mu);
+    g_unknown++;
+    pthread_mutex_unlock(&g_mu);
+}
+
 void SendStatusGet(SendStatus *status) {
     if (!status) return;
     pthread_mutex_lock(&g_mu);
@@ -485,6 +492,7 @@ void SendStatusGet(SendStatus *status) {
     status->rejected = g_rejected;
     status->recalled = g_recalled;
     status->media = g_media;
+    status->unknown = g_unknown;
     snprintf(status->names, sizeof(status->names), "%s", g_names ? g_names->label : "");
     status->state = g_state;
     snprintf(status->state_detail, sizeof(status->state_detail), "%s", g_state_detail);

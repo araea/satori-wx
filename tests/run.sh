@@ -39,14 +39,14 @@ build() {
     clang++ "${FLAGS[@]}" "${sources[@]}" "${linker[@]}" -o "$OUT/$program"
 }
 
-build server - server protocol multipart upload_stream tempstore webhook stealth wx_account wx_adapter wx_capabilities \
+build server - server protocol multipart upload_stream tempstore webhook stealth media wx_account wx_adapter wx_capabilities \
     tests/server_main.cpp cjson
 python3 "$R/tests/server_test.py" "$OUT/server"
 
-build server-lifecycle-test - server protocol multipart upload_stream tempstore webhook stealth tests/server_lifecycle_test.cpp cjson
+build server-lifecycle-test - server protocol multipart upload_stream tempstore webhook stealth media tests/server_lifecycle_test.cpp cjson
 timeout 10 "$OUT/server-lifecycle-test"
 
-build account-test - tests/account_test.cpp wx_account wx_adapter protocol wx_capabilities cjson
+build account-test - tests/account_test.cpp wx_account wx_adapter protocol wx_capabilities media cjson
 "$OUT/account-test"
 
 build wcdb-test -ldl tests/wcdb_test.cpp wcdb
@@ -76,10 +76,10 @@ build message-test - tests/message_test.cpp wx_message media xml_lite
 "$OUT/message-test"
 
 build capabilities-test "-llog -ldl" tests/capabilities_test.cpp wx_capabilities wx_send wx_names server protocol multipart \
-    upload_stream tempstore webhook stealth wx_account wx_adapter cjson
+    upload_stream tempstore webhook stealth media wx_account wx_adapter cjson
 "$OUT/capabilities-test"
 
-build keepalive-test "-llog -ldl" tests/keepalive_test.cpp wx_keepalive wx_send wx_names protocol cjson
+build keepalive-test "-llog -ldl" tests/keepalive_test.cpp wx_keepalive wx_send wx_names protocol media cjson
 "$OUT/keepalive-test"
 
 build names-test - tests/names_test.cpp wx_names
@@ -88,16 +88,16 @@ build names-test - tests/names_test.cpp wx_names
 build paths-test - tests/paths_test.cpp wx_paths
 "$OUT/paths-test"
 
-build content-test - tests/content_test.cpp protocol cjson
+build content-test - tests/content_test.cpp protocol media cjson
 "$OUT/content-test"
 
 build watch-test -lpthread tests/watch_test.cpp wx_watch
 "$OUT/watch-test"
 
-build tempstore-test - tests/tempstore_test.cpp tempstore
+build tempstore-test - tests/tempstore_test.cpp tempstore media
 "$OUT/tempstore-test"
 
-build upload-stream-test - tests/upload_stream_test.cpp upload_stream multipart tempstore
+build upload-stream-test - tests/upload_stream_test.cpp upload_stream multipart tempstore media
 "$OUT/upload-stream-test"
 
 build forward-test - tests/forward_test.cpp wx_forward protocol media xml_lite cjson

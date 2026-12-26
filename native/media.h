@@ -1,5 +1,6 @@
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 
 // Hashing and link signing for served message media.
 //
@@ -14,6 +15,16 @@ namespace satori {
 // RFC 1321 / RFC 6234 / RFC 2104. Digests are written as lowercase hex.
 void Md5Hex(const void *data, size_t size, char out[33]);
 void Sha256(const void *data, size_t size, unsigned char out[32]);
+struct Sha256Ctx {
+    uint32_t state[8];
+    uint64_t length;
+    unsigned char block[64];
+    size_t used;
+};
+void Sha256Init(Sha256Ctx *ctx);
+void Sha256Update(Sha256Ctx *ctx, const void *data, size_t size);
+void Sha256Final(Sha256Ctx *ctx, unsigned char out[32]);
+void Sha256Hex(const void *data, size_t size, char out[65]);
 void HmacSha256(const void *key, size_t key_size, const void *data, size_t size, unsigned char out[32]);
 
 // Derives the link-signing key from the configured token. Until it is called no link verifies.

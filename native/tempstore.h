@@ -33,7 +33,11 @@ bool TempStoreOriginalName(const char *name, char *out, size_t capacity);
 struct TempFile {
     const char *path;
     const char *content_type;
+    const char *original;
+    const char *sha256;
     size_t size;
+    uint64_t expires_at_ms;
+    uint64_t ttl_ms;
 };
 // Looks up a stored name; null when missing or expired. The result is borrowed.
 const TempFile *TempStoreGet(const char *name);
@@ -42,4 +46,19 @@ const TempFile *TempStoreGet(const char *name);
 // False for anything else: another platform, another internal route, or a name the store
 // does not know (expired, never uploaded, or not from this process).
 bool TempStoreResolveLink(const char *url, char *out, size_t capacity);
+bool TempStoreRecentlyExpired(const char *name);
+// Persistent state directory adjacent to the temp dir (files/.svc); for idempotency ledgers etc.
+bool TempStoreStateDir(char *out, size_t capacity);
+void TempStoreNoteServed(size_t bytes);
+struct TempStoreStats {
+    uint64_t uploaded;
+    uint64_t served;
+    uint64_t bytes_served;
+    uint64_t evicted;
+    uint64_t rejected;
+    uint64_t expired;
+    uint64_t live_files;
+    uint64_t live_bytes;
+};
+void TempStoreStatsGet(TempStoreStats *out);
 } // namespace satori

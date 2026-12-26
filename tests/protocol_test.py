@@ -62,6 +62,11 @@ class ProtocolTests(unittest.TestCase):
     def tearDown(self):
         os.close(self.write); self.proc.terminate(); self.proc.wait(timeout=3); self.proc.stdout.close()
         import shutil; shutil.rmtree(self.media, ignore_errors=True)
+    def wait_login(self):
+        for _ in range(100):
+            if self.http('meta')[1].get('logins'): return
+            time.sleep(.02)
+        self.fail('fixture login did not appear')
     def http(self, name, body=None, headers=None):
         h = {'Satori-Platform': 'wechat', 'Satori-User-ID': 'fixture'}
         h.update(headers or {})
@@ -81,19 +86,110 @@ class ProtocolTests(unittest.TestCase):
             if seq >= target: return seq
             time.sleep(.01)
         self.fail(f'sequence did not reach {target}')
+
+    def test_capability_snapshot_digest_and_health(self):
+        self.wait_login()
+        status, cap = self.http('internal/capabilities')
+        self.assertEqual(status, 200)
+        digest = cap.pop('digest')
+        canonical = json.dumps(cap, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        self.assertEqual(digest, __import__('hashlib').sha256(canonical.encode()).hexdigest())
+        self.assertTrue(cap['limits']['media_streaming'] and cap['limits']['media_range'])
+        self.assertIn('media.info', cap['actions'])
+        hstatus, hbody = self.http('healthz') if False else (None, None)
+        from http.client import HTTPConnection
+        c = HTTPConnection('127.0.0.1', wire.PORT, timeout=3)
+        c.request('GET', '/healthz')
+        r = c.getresponse(); health = json.loads(r.read()); c.close()
+        self.assertEqual(r.status, 200)
+        for key in ('contract', 'adapter', 'platform', 'version', 'ok', 'ready', 'online', 'listening', 'session', 'capabilities', 'send', 'platform_extension'):
+            self.assertIn(key, health)
+        self.assertEqual(health['contract'], 'satori-link/v1')
+        self.assertEqual(health['adapter'], 'satori-wx')
+        self.assertEqual(health['capabilities']['digest'], digest)
+        sstatus, status = self.http('internal/status')
+        self.assertEqual(sstatus, 200)
+        for key in ('events', 'heartbeat', 'media', 'queue', 'circuit'):
+            self.assertIn(key, status)
+        self.assertEqual(status['events']['clients'], 0)
+
+    def test_contract_receipt_media_ref_and_auth_query(self):
+        self.wait_login()
+        payload = b'contract-media-ref-payload'
+        body, h = self.multipart(payload, name='报告.txt', ctype='text/plain')
+        status, result = wire.ServerTests.http(self, '/v1/upload.create', body, headers=h)
+        self.assertEqual(status, 200, result)
+        url = result['file']
+        media = result['file__media']
+        self.assertEqual(media['uri'], url)
+        self.assertEqual(media['owner_login'], 'wechat:fixture')
+        self.assertEqual(media['filename'], '报告.txt')
+        self.assertEqual(media['mime'], 'text/plain')
+        self.assertEqual(media['size_bytes'], len(payload))
+        self.assertEqual(media['sha256'], __import__('hashlib').sha256(payload).hexdigest())
+        self.assertTrue(media['streaming'] and media['range'])
+        self.assertGreater(media['ttl_ms'], 0)
+        self.assertGreater(media['expires_at_ms'], 0)
+        info_status, info = self.http('internal/media.info', {'uri': url})
+        self.assertEqual(info_status, 200, info)
+        self.assertEqual(info['sha256'], media['sha256'])
+        self.assertEqual(info['owner_login'], 'wechat:fixture')
+        pstatus, pheaders, pbody = wire.ServerTests.raw_http('/v1/proxy/' + url)
+        self.assertEqual((pstatus, pbody), (200, payload))
+        self.assertEqual(pheaders['x-media-owner'], 'wechat:fixture')
+        self.assertEqual(pheaders['x-media-sha256'], media['sha256'])
+        self.assertIn('x-media-expires-at-ms', pheaders)
+        rstatus, rheaders, rbody = wire.ServerTests.raw_http('/v1/proxy/' + url, headers={'Range': 'bytes=99999-'})
+        self.assertEqual(rstatus, 416)
+        self.assertEqual(json.loads(rbody)['code'], 'range_not_satisfiable')
+        # Standard clients still receive the Satori Message[] array.
+        st3, arr3 = self.http('message.create', {'channel_id': 'c', 'content': 'plain'})
+        self.assertEqual(st3, 200)
+        self.assertIsInstance(arr3, list)
+        # Unified HTTP query token auth works on both routes.
+        from http.client import HTTPConnection
+        c = HTTPConnection('127.0.0.1', wire.PORT, timeout=3)
+        c.request('POST', '/v1/meta', b'{}', {'Content-Type': 'application/json'})
+        self.assertEqual(c.getresponse().status, 401)
+        c.close()
+        c = HTTPConnection('127.0.0.1', wire.PORT, timeout=3)
+        c.request('POST', '/v1/meta?access_token=' + TOKEN, b'{}', {'Content-Type': 'application/json'})
+        self.assertEqual(c.getresponse().status, 200)
+        c.close()
+        c = HTTPConnection('127.0.0.1', wire.PORT, timeout=3)
+        c.request('POST', '/v1/meta?access_token=wrong', b'{}', {'Content-Type': 'application/json'})
+        self.assertEqual(c.getresponse().status, 403)
+        c.close()
+
+    def test_resume_cursor_accepted_with_session(self):
+        self.wait_login()
+        with Wire() as w:
+            w.upgrade(); _, ready_raw = w.identify()
+            ready = json.loads(ready_raw)['body']
+            self.publish(self.event('first'))
+            ev = json.loads(w.receive()[1])['body']
+        with Wire() as w:
+            w.upgrade()
+            _, ready_raw = w.identify(resume_after=ev['sequence'], session_id=ready['session']['id'])
+            resumed = json.loads(ready_raw)['body']
+            self.assertTrue(resumed['payload']['resume']['accepted'], resumed)
+            self.assertEqual(resumed['session']['id'], ready['session']['id'])
+            self.publish(self.event('second'))
+            self.assertEqual(json.loads(w.receive()[1])['body']['message']['content'], 'second')
+
     def test_all_standard_routes_and_schema(self):
         status, capabilities = self.http('internal/capabilities')
         self.assertEqual(status, 200)
-        self.assertEqual(set(capabilities['standard_methods']), set(PARAMS) | {'upload.create'})
-        self.assertEqual(capabilities.get('contract'), 'satori-link/v1')
+        self.assertEqual(set(capabilities['methods']), set(PARAMS) | {'upload.create'})
         for key in ('methods', 'events', 'elements', 'actions', 'unsupported'):
             self.assertIsInstance(capabilities.get(key), list, key)
-        self.assertEqual(set(capabilities['methods']), set(capabilities['standard_methods']))
-        self.assertEqual(set(capabilities['events']), set(capabilities['event_types']))
-        self.assertEqual(set(capabilities['elements']), set(capabilities['message_elements']))
+        self.assertTrue(capabilities.get('digest'))
+        self.assertGreaterEqual(capabilities.get('updated_at_ms'), 0)
+        self.assertIsInstance(capabilities.get('platform_extension'), dict)
         limits = capabilities['limits']
-        for key in ('upload_bytes', 'inline_media_bytes', 'message_elements', 'messages_per_request', 'send_timeout_ms'):
+        for key in ('upload_bytes', 'media_max_bytes', 'inline_media_bytes', 'message_elements', 'messages_per_request', 'send_timeout_ms', 'media_ttl_ms'):
             self.assertIsInstance(limits.get(key), int, key)
+        self.assertTrue(limits.get('media_streaming') and limits.get('media_range'))
         self.assertEqual(limits['message_elements'], 8)
         for name, params in PARAMS.items():
             with self.subTest(method=name):
@@ -256,7 +352,6 @@ class ProtocolTests(unittest.TestCase):
         length = b'\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n'
         cases = [
             ('unknown login', b'Satori-Platform: wechat\r\nSatori-User-ID: nobody\r\nContent-Type: ' + h['Content-Type'].encode(), 403),
-            ('no login headers', b'Content-Type: ' + h['Content-Type'].encode(), 400),
             ('not multipart', b'Satori-Platform: wechat\r\nSatori-User-ID: fixture\r\nContent-Type: application/json', 415),
             ('multipart without boundary', b'Satori-Platform: wechat\r\nSatori-User-ID: fixture\r\nContent-Type: multipart/form-data; x=1', 415),
         ]
@@ -264,6 +359,10 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(name), Wire() as w:
                 w.sock.sendall(base + extra + length)   # only the headers: the answer must not wait for the body
                 self.assertEqual(int(w.file.readline().split()[1]), code)
+        # Single-account adapters accept omitted login selectors when the body is complete.
+        with Wire() as w:
+            w.sock.sendall(base + b'Content-Type: ' + h['Content-Type'].encode() + length + body)
+            self.assertEqual(int(w.file.readline().split()[1]), 200)
         # Announcing more than the streaming ceiling is refused outright.
         with Wire() as w:
             w.sock.sendall(base + b'Satori-Platform: wechat\r\nSatori-User-ID: fixture\r\nContent-Type: ' + h['Content-Type'].encode() +
@@ -330,17 +429,20 @@ class ProtocolTests(unittest.TestCase):
         with Wire() as w:
             w.upgrade(); _, ready = w.identify()
             ready = json.loads(ready)
-            extension = ready['body'].pop('satori_wx')  # the process identity rides in READY only
+            extension = ready['body'].pop('platform_extension')
             meta = self.http('meta')[1]
             self.assertEqual(ready['body']['logins'], meta['logins'])
             self.assertEqual(ready['body']['proxy_urls'], meta['proxy_urls'])
             self.assertEqual(ready['body']['contract'], 'satori-link/v1')
+            self.assertEqual(ready['body']['payload']['ready'], True)
             self.assertEqual(ready['body']['sequence'], extension['sn'])
-            self.assertEqual(ready['body']['timestamp_ms'], int(extension['session_id']))
+            self.assertGreater(ready['body']['timestamp_ms'], 0)
+            self.assertEqual(ready['body']['session']['id'], extension['session_id'])
+            self.assertEqual(ready['body']['session']['epoch'], extension['epoch'])
             self.assertEqual(extension['sn'], self.http('internal/status')[1]['sequence'])
             with Wire() as again:  # same process, same session id; a restart would change it
                 again.upgrade(); _, second = again.identify()
-                self.assertEqual(json.loads(second)['body']['satori_wx']['session_id'], extension['session_id'])
+                self.assertEqual(json.loads(second)['body']['session']['id'], extension['session_id'])
             self.assertEqual(self.http('login.get')[1], ready['body']['logins'][0])
             self.publish({'proxy_urls': [], 'logins': [{'fake': True}]}, meta=True)
             op, body = w.receive()
@@ -379,7 +481,7 @@ class ProtocolTests(unittest.TestCase):
             w.upgrade(); _, ready = w.identify(sn=first['sn'])
             self.assertEqual(json.loads(ready)['body']['logins'][0]['status'], 0)
             w.send('{"op":1}')
-            self.assertEqual(w.receive(), (1, b'{"op":2}'))
+            self.assertEqual(w.receive(), (1, b'{"op":2,"body":{}}'))
         self.assertEqual(self.http('message.create', PARAMS['message.create'])[0], 503)
     def test_unsupported_feature(self):
         self.publish({'type': 'login-updated', 'login': self.login(features=[])})

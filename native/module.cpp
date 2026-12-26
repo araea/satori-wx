@@ -95,6 +95,17 @@ bool ReadEnabled(const char *dir) {
 // Adds backend-specific fields to /v1/internal/status and /v1/internal/capabilities: the
 // sender's state and counters, plus (for capabilities) the methods WeChat cannot express.
 void AddBackendStatus(cJSON *object, bool capabilities) {
+    if (capabilities) {
+        cJSON *cap = satori::WeChatCapability();
+        if (!cap) return;
+        for (cJSON *child = cap->child, *next = nullptr; child; child = next) {
+            next = child->next;
+            cJSON_DetachItemViaPointer(cap, child);
+            cJSON_AddItemToObject(object, child->string, child);
+        }
+        cJSON_Delete(cap);
+        return;
+    }
     // The cached state only: the keeper probes on its own thread (after a login, on a retry schedule,
     // on the heartbeat, and when KeepaliveStatus below asks it to), never on this one.
     satori::SendStatus status{};
@@ -105,8 +116,6 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
         cJSON_AddBoolToObject(send, "ready", status.ready);
         cJSON_AddBoolToObject(send, "resolved", status.resolved);
         cJSON_AddBoolToObject(send, "dispatcher", status.dispatcher);
-        // ready: it can send. waiting: classes found, network not up yet. incompatible: this WeChat build
-        // lacks what the sender reflects on (WeChat is obfuscated and renames them between releases).
         cJSON_AddStringToObject(send, "state",
                                 status.state == satori::kSendReady          ? "ready"
                                 : status.state == satori::kSendWaiting      ? "waiting"
@@ -120,6 +129,8 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
         cJSON_AddNumberToObject(send, "rejected", static_cast<double>(status.rejected));
         cJSON_AddNumberToObject(send, "recalled", static_cast<double>(status.recalled));
         cJSON_AddNumberToObject(send, "media", static_cast<double>(status.media));
+        cJSON_AddNumberToObject(send, "unknown", static_cast<double>(status.unknown));
+        cJSON_AddNumberToObject(send, "outcome_unknown", static_cast<double>(status.unknown));
         if (status.last_age_ms >= 0) {
             cJSON_AddNumberToObject(send, "last_age_ms", static_cast<double>(status.last_age_ms));
             cJSON_AddBoolToObject(send, "last_ok", status.last_ok);
@@ -143,111 +154,6 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
     }
     satori::KeepaliveStatus(object);
     satori::StealthStatus(object);
-    if (!capabilities) return;
-    // The vocabulary shared with satori-qq's internal/capabilities (adapter, version, platform,
-    // standard_methods, unsupported, event_types, message_elements, limits): acumen negotiates
-    // on it instead of guessing from the adapter's name. standard_methods is added by the server
-    // from login.features; `unsupported` below is the standard methods WeChat has no concept for.
-    cJSON_AddStringToObject(object, "contract", "satori-link/v1");
-    cJSON_AddStringToObject(object, "adapter", "satori-wx");
-    cJSON_AddStringToObject(object, "version", SATORI_WX_VERSION);
-    cJSON_AddStringToObject(object, "platform", "wechat");
-    cJSON *profile = cJSON_CreateObject();
-    if (profile) {
-        cJSON_AddItemToObject(object, "platform_profile", profile);
-        cJSON_AddStringToObject(profile, "platform", "wechat");
-        cJSON_AddStringToObject(profile, "adapter", "satori-wx");
-        cJSON *aliases = cJSON_CreateArray();
-        if (aliases) {
-            cJSON_AddItemToArray(aliases, cJSON_CreateString("wx"));
-            cJSON_AddItemToArray(aliases, cJSON_CreateString("wechat"));
-            cJSON_AddItemToObject(profile, "aliases", aliases);
-        }
-        cJSON_AddStringToObject(profile, "private_prefix", "");
-        cJSON_AddStringToObject(profile, "group_prefix", "");
-        cJSON_AddStringToObject(profile, "self_chat", "filehelper");
-    }
-    // The events this backend can raise, so a client can tell "nothing happened" from "cannot".
-    static const char *const kEvents[] = {
-        "message-created",      "message-deleted", "guild-added",    "guild-removed",  "guild-member-added",
-        "guild-member-removed", "friend-added",    "friend-removed", "friend-request", "guild-request",
-        "login-added",          "login-updated",   "login-removed",
-    };
-    cJSON *event_names = cJSON_CreateArray();
-    if (event_names) {
-        cJSON_AddItemToObject(object, "event_types", event_names);
-        for (const char *name : kEvents) cJSON_AddItemToArray(event_names, cJSON_CreateString(name));
-    }
-    // What message.create understands, so a client can pick its elements without trial and error:
-    // each media element is its own WeChat message; a <video> that is not an MP4 or an <audio> that
-    // WeChat cannot play as a voice message goes out as a file (the returned Message says so).
-    static const char *const kElements[] = {"text",  "at",  "a",     "br",    "p",   "message",
-                                            "quote", "img", "video", "audio", "file"};
-    cJSON *elements = cJSON_CreateArray();
-    if (elements) {
-        cJSON_AddItemToObject(object, "message_elements", elements);
-        for (const char *name : kElements) cJSON_AddItemToArray(elements, cJSON_CreateString(name));
-    }
-    // Contract v1 aliases keep capability negotiation data-shaped and platform-neutral.
-    size_t feature_count = 0;
-    const char *const *features = satori::WeChatFeatures(&feature_count);
-    cJSON *methods = cJSON_CreateArray();
-    cJSON *contract_events = cJSON_CreateArray();
-    cJSON *contract_elements = cJSON_CreateArray();
-    if (methods) {
-        cJSON_AddItemToObject(object, "methods", methods);
-        for (size_t i = 0; i < feature_count; ++i)
-            if (strcmp(features[i], "guild.plain")) cJSON_AddItemToArray(methods, cJSON_CreateString(features[i]));
-    }
-    if (contract_events) {
-        cJSON_AddItemToObject(object, "events", contract_events);
-        for (const char *name : kEvents) cJSON_AddItemToArray(contract_events, cJSON_CreateString(name));
-    }
-    if (contract_elements) {
-        cJSON_AddItemToObject(object, "elements", contract_elements);
-        for (const char *name : kElements) cJSON_AddItemToArray(contract_elements, cJSON_CreateString(name));
-    }
-    cJSON *limits = cJSON_CreateObject();
-    if (limits) {
-        cJSON_AddItemToObject(object, "limits", limits);
-        cJSON_AddNumberToObject(limits, "upload_bytes",
-                                static_cast<double>(1ull << 30)); // upload.create, streamed to disk
-        cJSON_AddNumberToObject(limits, "inline_media_bytes",
-                                static_cast<double>(12u << 20)); // data: / base64:// non-picture media
-        cJSON_AddNumberToObject(limits, "inline_image_bytes", static_cast<double>(8u << 20));
-        cJSON_AddNumberToObject(limits, "messages_per_request", 16); // <message> parts
-        cJSON_AddNumberToObject(limits, "message_elements", 8);
-        cJSON_AddNumberToObject(limits, "media_per_message", 8);
-        cJSON_AddNumberToObject(limits, "images_per_message", 4);
-        cJSON_AddNumberToObject(limits, "voice_max_seconds", 60); // longer <audio> goes out as a file
-        cJSON_AddNumberToObject(limits, "upload_ttl_seconds", 300);
-        cJSON_AddNumberToObject(limits, "send_timeout_ms", 12000);
-    }
-    // The internal/* routes, named like satori-qq's `actions` so a client checks one list on both.
-    static const char *const kActions[] = {
-        "status",
-        "capabilities",
-        "pat",
-        "at_all_quota",
-        "stealth",
-        "conversation.list",
-        "message.search",
-        "message.context",
-        "contact.search",
-        "guild.announcement",
-        "request.list",
-    };
-    cJSON *actions = cJSON_CreateArray();
-    if (actions) {
-        cJSON_AddItemToObject(object, "actions", actions);
-        for (const char *name : kActions) cJSON_AddItemToArray(actions, cJSON_CreateString(name));
-    }
-    size_t unsupported_count = 0;
-    const char *const *unsupported = satori::WeChatUnsupported(&unsupported_count);
-    cJSON *removed = cJSON_CreateArray();
-    if (!removed) return;
-    cJSON_AddItemToObject(object, "unsupported", removed);
-    for (size_t i = 0; i < unsupported_count; ++i) cJSON_AddItemToArray(removed, cJSON_CreateString(unsupported[i]));
 }
 
 void *Serve(void *) {
@@ -415,9 +321,11 @@ public:
             __android_log_print(ANDROID_LOG_INFO, "SatoriWx", "removed %d legacy footprint entries", legacy);
         // 痕迹收敛在服务器起来之前做：清环境、收窄自身 RWX、记住数据目录供自检。
         satori::StealthInit(g_data_dir);
-        char temp_dir[300];
+        char temp_dir[300], state_dir[300];
         satori::StorePath(temp_dir, sizeof(temp_dir), g_data_dir, "tmp");
+        satori::StoreDir(state_dir, sizeof(state_dir), g_data_dir);
         satori::SetTempDir(temp_dir);
+        satori::SetSessionDir(state_dir);
         satori::MediaSetSecret(g_config.token);
         satori::SetMediaResolver(satori::WeChatMediaResolver);
         satori::SetStatusProvider(AddBackendStatus);

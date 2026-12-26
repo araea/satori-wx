@@ -557,9 +557,11 @@ int main() {
         Outcome unavailable = Create(content);
         Check(unavailable.status == 502 && !strcmp(Code(unavailable), "store_unavailable") && g_call_count == 0,
               "a missing watermark prevents dispatch instead of claiming an old file");
-        Check(!strcmp(Field(unavailable, "category"), "platform_error") &&
-                  !strcmp(Field(unavailable, "retry_class"), "never"),
-              "store_unavailable carries platform_error/never");
+        Check(!strcmp(Field(unavailable, "category"), "temporarily_unavailable") &&
+                  !strcmp(Field(unavailable, "retry_class"), "safe_after_delay") &&
+                  cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(unavailable.body, "retry_after_ms")) &&
+                  cJSON_GetObjectItemCaseSensitive(unavailable.body, "retry_after_ms")->valuedouble >= 500,
+              "store_unavailable carries safe_after_delay/retry_after_ms");
         cJSON_Delete(unavailable.body);
         g_watermark = 0;
         g_file_misses = 2;
@@ -906,6 +908,60 @@ int main() {
         const Outcome outcome = Create("");
         Check(outcome.status == 400 && !strcmp(Code(outcome), ""), "empty content has no error code");
         cJSON_Delete(outcome.body);
+    }
+
+    // Contract-mode response: unified SendReceipt envelope, stable receipt_id per key.
+    {
+        const satori::Method *method = satori::FindMethod("message.create");
+        cJSON *params = cJSON_CreateObject();
+        cJSON_AddStringToObject(params, "channel_id", "filehelper");
+        cJSON_AddStringToObject(params, "content", "contract receipt");
+        cJSON_AddStringToObject(params, "idempotency_key", "backend-idem-1");
+        satori::Request request{};
+        request.method = method;
+        request.platform = "wechat";
+        request.user = "self_wxid";
+        request.params = params;
+        request.contract_mode = true;
+        request.idempotency_key = "backend-idem-1";
+        request.session_id = "session-test";
+        request.session_epoch = 3;
+        request.sequence = 42;
+        const satori::Backend *backend = satori::WeChatBackend();
+        satori::Response first = backend->call(backend->context, request);
+        Check(first.status == 200 && first.body, "contract response is a 200 envelope");
+        if (first.body) {
+            const auto *payload = cJSON_GetObjectItemCaseSensitive(first.body, "payload");
+            const auto *err = payload ? cJSON_GetObjectItemCaseSensitive(payload, "error") : nullptr;
+            Check(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(first.body, "contract")) &&
+                      !strcmp(cJSON_GetObjectItemCaseSensitive(first.body, "contract")->valuestring, "satori-link/v1"),
+                  "contract response carries contract version");
+            Check(payload && cJSON_IsString(cJSON_GetObjectItemCaseSensitive(payload, "status")) &&
+                      !strcmp(cJSON_GetObjectItemCaseSensitive(payload, "status")->valuestring, "failed"),
+                  "failed send maps to SendReceipt.status=failed");
+            Check(payload && cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(payload, "requested_count")) &&
+                      cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(payload, "sent_count")),
+                  "receipt carries counts");
+            Check(err && cJSON_IsString(cJSON_GetObjectItemCaseSensitive(err, "category")) &&
+                      !strcmp(cJSON_GetObjectItemCaseSensitive(err, "category")->valuestring, "platform_error") &&
+                      cJSON_IsString(cJSON_GetObjectItemCaseSensitive(err, "diagnostic_ref")),
+                  "platform failure carries diagnostic_ref");
+            const char *receipt_id = payload && cJSON_IsString(cJSON_GetObjectItemCaseSensitive(payload, "receipt_id"))
+                                         ? cJSON_GetObjectItemCaseSensitive(payload, "receipt_id")->valuestring
+                                         : "";
+            Check(receipt_id[0] != 0, "receipt_id present");
+            satori::Response second = backend->call(backend->context, request);
+            Check(second.status == 200 && second.body, "idempotent replay is an envelope");
+            if (second.body) {
+                const auto *p2 = cJSON_GetObjectItemCaseSensitive(second.body, "payload");
+                const auto *rid2 = p2 ? cJSON_GetObjectItemCaseSensitive(p2, "receipt_id") : nullptr;
+                Check(cJSON_IsString(rid2) && !strcmp(rid2->valuestring, receipt_id),
+                      "same idempotency key returns the same receipt_id");
+            }
+            cJSON_Delete(second.body);
+        }
+        cJSON_Delete(first.body);
+        cJSON_Delete(params);
     }
 
     char cleanup[600];

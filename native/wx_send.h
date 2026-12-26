@@ -88,6 +88,7 @@ struct SendStatus {
     long long rejected;    // refused before dispatch (bad request, or a message that is not ours to recall)
     long long recalled;    // revoke scenes accepted for dispatch
     long long media;       // pictures handed to the image pipeline
+    long long unknown;     // outcome unknown (confirmation window expired)
     long long last_age_ms; // ms since the last attempt, or -1 when there was none
     bool last_ok;
     int last_net_id;
@@ -99,6 +100,7 @@ struct SendStatus {
     char state_detail[160]; // why, when state is not kSendReady
 };
 void SendStatusGet(SendStatus *status);
+void SendNoteUnknown();
 
 // ---- Reflection helpers shared with the room/contact actions (implemented in wx_send.cpp).
 // The host class loader and the network dispatcher are resolved once for the whole module.

@@ -2,6 +2,8 @@
 #include "wx_live.h"
 #include "wx_watch.h"
 #include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include "wx_forward.h"
 #include "wx_room.h"
 #include "wx_send.h"
@@ -23,69 +25,112 @@ namespace {
 constexpr size_t kOutgoingMax = 4000;
 constexpr size_t kImages = 4;
 
-// message.create 幂等缓存：同一账号、同一 idempotency_key 只产生一次发送结果。
-struct IdemEntry {
-    char key[384];
-    int status;
-    char *body;
-    unsigned long long at_ms;
-};
-constexpr int kIdemSlots = 64;
-pthread_mutex_t g_idem_mu = PTHREAD_MUTEX_INITIALIZER;
-IdemEntry g_idem[kIdemSlots];
-int g_idem_next = 0;
-
-unsigned long long IdemNowMs() {
+// message.create 幂等账本：按账号/会话/幂等键持久化到 files/.svc/idem（24h），
+// 同键重放返回同一结果/错误，结果不明绝不重新派发。
+constexpr uint64_t kIdemTtlMs = 24ull * 3600 * 1000;
+unsigned long long WallNowMs() {
     timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(CLOCK_REALTIME, &ts);
     return static_cast<unsigned long long>(ts.tv_sec) * 1000ULL + ts.tv_nsec / 1000000ULL;
 }
+
+bool IdemDir(char *out, size_t capacity) {
+    char state[900];
+    if (!TempStoreStateDir(state, sizeof(state))) return false;
+    if (snprintf(out, capacity, "%s/idem", state) >= static_cast<int>(capacity)) return false;
+    if (mkdir(out, 0700) && errno != EEXIST) return false;
+    return true;
+}
+
+void IdemCleanup(const char *dir) {
+    DIR *handle = opendir(dir);
+    if (!handle) return;
+    const unsigned long long cutoff = WallNowMs() > kIdemTtlMs ? WallNowMs() - kIdemTtlMs : 0;
+    while (const dirent *entry = readdir(handle)) {
+        if (entry->d_name[0] == '.' || !strstr(entry->d_name, ".json")) continue;
+        char path[1200];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name) >= static_cast<int>(sizeof(path))) continue;
+        struct stat info{};
+        if (!stat(path, &info) && static_cast<unsigned long long>(info.st_mtime) * 1000ULL < cutoff) unlink(path);
+    }
+    closedir(handle);
+}
+
 cJSON *IdemLookup(const char *key, int *status) {
     if (!key || !*key) return nullptr;
-    pthread_mutex_lock(&g_idem_mu);
-    cJSON *out = nullptr;
-    for (int i = 0; i < kIdemSlots; ++i) {
-        if (g_idem[i].body && !strcmp(g_idem[i].key, key)) {
-            if (IdemNowMs() - g_idem[i].at_ms < 30 * 60 * 1000ULL) {
-                out = cJSON_Parse(g_idem[i].body);
-                if (status) *status = g_idem[i].status;
-            }
-            break;
-        }
+    char dir[1024], path[1200], digest[65];
+    if (!IdemDir(dir, sizeof(dir))) return nullptr;
+    Sha256Hex(key, strlen(key), digest);
+    snprintf(path, sizeof(path), "%s/%s.json", dir, digest);
+    FILE *file = fopen(path, "re");
+    if (!file) return nullptr;
+    struct stat info{};
+    if (fstat(fileno(file), &info) || static_cast<uint64_t>(info.st_size) > 512 * 1024) {
+        fclose(file);
+        return nullptr;
     }
-    pthread_mutex_unlock(&g_idem_mu);
-    return out;
+    if (WallNowMs() > static_cast<unsigned long long>(info.st_mtime) * 1000ULL + kIdemTtlMs) {
+        fclose(file);
+        unlink(path);
+        return nullptr;
+    }
+    char *text = static_cast<char *>(malloc(static_cast<size_t>(info.st_size) + 1));
+    if (!text) {
+        fclose(file);
+        return nullptr;
+    }
+    const size_t got = fread(text, 1, static_cast<size_t>(info.st_size), file);
+    fclose(file);
+    text[got] = 0;
+    char *line = strchr(text, '\n');
+    if (!line) {
+        free(text);
+        return nullptr;
+    }
+    *line = 0;
+    const int code = atoi(text);
+    cJSON *body = cJSON_ParseWithLength(line + 1, strlen(line + 1));
+    free(text);
+    if (!body) return nullptr;
+    if (status) *status = code;
+    return body;
 }
+
 void IdemStore(const char *key, int status, const cJSON *body) {
-    if (!key || !*key || !body || status < 200 || status >= 300) return;
+    if (!key || !*key || !body || status < 200 || status >= 600) return;
+    char dir[1024], path[1200], tmp[1240], digest[65];
+    if (!IdemDir(dir, sizeof(dir))) return;
     char *text = cJSON_PrintUnformatted(body);
     if (!text) return;
-    pthread_mutex_lock(&g_idem_mu);
-    int slot = -1;
-    for (int i = 0; i < kIdemSlots; ++i) {
-        if (!g_idem[i].body || !strcmp(g_idem[i].key, key)) {
-            slot = i;
-            break;
-        }
+    Sha256Hex(key, strlen(key), digest);
+    snprintf(path, sizeof(path), "%s/%s.json", dir, digest);
+    snprintf(tmp, sizeof(tmp), "%s/.%s.tmp-%d", dir, digest, static_cast<int>(getpid()));
+    FILE *file = fopen(tmp, "w");
+    if (file) {
+        fprintf(file, "%d\n%s", status, text);
+        fclose(file);
+        chmod(tmp, 0600);
+        if (rename(tmp, path)) unlink(tmp);
     }
-    if (slot < 0) {
-        slot = g_idem_next;
-        g_idem_next = (g_idem_next + 1) % kIdemSlots;
-    }
-    free(g_idem[slot].body);
-    snprintf(g_idem[slot].key, sizeof(g_idem[slot].key), "%s", key);
-    g_idem[slot].status = status;
-    g_idem[slot].body = text;
-    g_idem[slot].at_ms = IdemNowMs();
-    pthread_mutex_unlock(&g_idem_mu);
+    free(text);
+    static unsigned counter = 0;
+    if ((++counter % 64) == 0) IdemCleanup(dir);
 }
+
 char *IdemKey(const Request &request) {
+    const char *idem = "";
     const cJSON *value = cJSON_GetObjectItemCaseSensitive(request.params, "idempotency_key");
-    const char *idem = cJSON_IsString(value) ? value->valuestring : "";
-    if (!idem || !*idem) return nullptr;
-    char *key = static_cast<char *>(malloc(384));
+    if (cJSON_IsString(value) && *value->valuestring)
+        idem = value->valuestring;
+    else if (request.idempotency_key && *request.idempotency_key)
+        idem = request.idempotency_key;
+    if (!*idem) return nullptr;
+    const cJSON *channel = cJSON_GetObjectItemCaseSensitive(request.params, "channel_id");
+    const char *ch = cJSON_IsString(channel) ? channel->valuestring : "";
+    char *key = static_cast<char *>(malloc(512));
     if (!key) return nullptr;
-    snprintf(key, 384, "%s|%s|%s", request.platform ? request.platform : "", request.user ? request.user : "", idem);
+    snprintf(key, 512, "%s|%s|%s|%s", request.platform ? request.platform : "", request.user ? request.user : "", ch,
+             idem);
     return key;
 }
 
@@ -149,24 +194,29 @@ Response Failure(const char *code, const char *detail, bool rejected) {
     if (!body) return {502, nullptr};
     const bool unconfirmed = strstr(code, "unconfirmed") != nullptr;
     const bool unsupported = strstr(code, "unsupported") != nullptr || strstr(code, "not_supported") != nullptr;
+    const bool retryable = !unconfirmed && !unsupported &&
+                           (rejected || !strcmp(code, "store_unavailable") || !strcmp(code, "upload_failed") ||
+                            !strcmp(code, "send_timeout"));
     cJSON_AddStringToObject(body, "contract", "satori-link/v1");
     cJSON_AddStringToObject(body, "code", code);
     cJSON_AddStringToObject(body, "message", detail && *detail ? detail : code);
     const char *category = unconfirmed   ? "outcome_unknown"
                            : unsupported ? "unsupported"
-                           : rejected    ? "temporarily_unavailable"
+                           : retryable   ? "temporarily_unavailable"
                                          : "platform_error";
-    const char *retry = unconfirmed ? "unknown_outcome" : (unsupported || !rejected) ? "never" : "safe";
+    const char *retry = unconfirmed ? "unknown_outcome" : retryable ? "safe_after_delay" : "never";
     cJSON_AddStringToObject(body, "category", category);
     cJSON_AddStringToObject(body, "retry_class", retry);
-    cJSON_AddStringToObject(body, "diagnostic_ref", "diag://satori-wx/send");
+    if (!strcmp(retry, "safe_after_delay"))
+        cJSON_AddNumberToObject(body, "retry_after_ms", !strcmp(code, "upload_failed") ? 2000 : 1000);
+    if (!strcmp(category, "platform_error") || unconfirmed)
+        cJSON_AddStringToObject(body, "diagnostic_ref", "diag://satori-wx/send");
     cJSON *platform = cJSON_CreateObject();
     if (platform) {
         cJSON_AddItemToObject(body, "platform_error", platform);
-        // Distinguishes "refused by policy" (disabled, pacing) from a send that
-        // actually reached WeChat and failed; platform details stay off the standard layer.
         if (rejected) cJSON_AddBoolToObject(platform, "rejected", true);
     }
+    if (unconfirmed) SendNoteUnknown();
     return {502, body};
 }
 
@@ -562,9 +612,20 @@ cJSON *SentMediaMessage(Store *store, const char *channel_id, long long local_id
 // A failure partway through a multi-message request says how much had already gone out.
 Response FailureAfter(const char *code, const char *detail, bool rejected, size_t already_sent) {
     Response response = Failure(code, detail, rejected);
-    if (response.body && already_sent) {
+    if (response.body) {
         cJSON *platform = cJSON_GetObjectItemCaseSensitive(response.body, "platform_error");
-        if (platform) cJSON_AddNumberToObject(platform, "sent", static_cast<double>(already_sent));
+        if (!cJSON_IsObject(platform)) platform = cJSON_AddObjectToObject(response.body, "platform_error");
+        if (platform) {
+            cJSON_AddNumberToObject(platform, "sent", static_cast<double>(already_sent));
+            cJSON_AddNumberToObject(platform, "requested_count", static_cast<double>(already_sent + 1));
+        }
+        if (already_sent > 0 && !strcmp(code, "send_timeout")) {
+            cJSON_DeleteItemFromObjectCaseSensitive(response.body, "retry_after_ms");
+            cJSON_ReplaceItemInObjectCaseSensitive(response.body, "category", cJSON_CreateString("platform_error"));
+            cJSON_ReplaceItemInObjectCaseSensitive(response.body, "retry_class", cJSON_CreateString("never"));
+            if (!cJSON_GetObjectItemCaseSensitive(response.body, "diagnostic_ref"))
+                cJSON_AddStringToObject(response.body, "diagnostic_ref", "diag://satori-wx/send");
+        }
     }
     return response;
 }
@@ -1179,26 +1240,180 @@ Response CreateMessages(const Request &request, Store *store) {
     return {200, all};
 }
 
+bool ResponseSideEffect(int status, const cJSON *body) {
+    if (status == 200) return true;
+    if (!body || !cJSON_IsObject(body)) return false;
+    const cJSON *category = cJSON_GetObjectItemCaseSensitive(body, "category");
+    const cJSON *code = cJSON_GetObjectItemCaseSensitive(body, "code");
+    const char *cat = cJSON_IsString(category) ? category->valuestring : "";
+    const char *c = cJSON_IsString(code) ? code->valuestring : "";
+    if (!strcmp(cat, "outcome_unknown")) return true;
+    if (!strcmp(c, "send_timeout")) return true;
+    if (!strcmp(c, "store_unavailable") || !strcmp(c, "upload_failed")) return false;
+    const cJSON *platform = cJSON_GetObjectItemCaseSensitive(body, "platform_error");
+    const cJSON *rejected = cJSON_IsObject(platform) ? cJSON_GetObjectItemCaseSensitive(platform, "rejected") : nullptr;
+    if (cJSON_IsTrue(rejected)) return false;
+    return !strcmp(cat, "platform_error");
+}
+
+cJSON *BuildReceipt(const Request &request, int status, const cJSON *body, const char *idem_key) {
+    cJSON *receipt = cJSON_CreateObject();
+    if (!receipt) return nullptr;
+    static unsigned long long seq = 0;
+    const unsigned long long now = WallNowMs();
+    const char *key = idem_key && *idem_key ? idem_key : "";
+    char generated[96];
+    if (!*key) {
+        snprintf(generated, sizeof(generated), "wx:auto:%llu:%llu", now, ++seq);
+        key = generated;
+    }
+    char hash_input[1024];
+    const char *rclass = "never";
+    int sent = 0, requested = 1;
+    cJSON *ids = cJSON_CreateArray();
+    cJSON *error_copy = nullptr;
+    if (status >= 200 && status < 300 && body && cJSON_IsArray(body)) {
+        for (const cJSON *item = body->child; item; item = item->next) {
+            const cJSON *id = cJSON_GetObjectItemCaseSensitive(item, "id");
+            if (cJSON_IsString(id))
+                cJSON_AddItemToArray(ids, cJSON_CreateString(id->valuestring));
+            else if (cJSON_IsNumber(id)) {
+                char num[32];
+                snprintf(num, sizeof(num), "%.0f", id->valuedouble);
+                cJSON_AddItemToArray(ids, cJSON_CreateString(num));
+            }
+        }
+        sent = cJSON_GetArraySize(ids);
+        requested = sent > 0 ? sent : 1;
+    } else if (body && cJSON_IsObject(body)) {
+        error_copy = cJSON_Duplicate(body, true);
+        const cJSON *category = cJSON_GetObjectItemCaseSensitive(body, "category");
+        const cJSON *retry = cJSON_GetObjectItemCaseSensitive(body, "retry_class");
+        const cJSON *platform = cJSON_GetObjectItemCaseSensitive(body, "platform_error");
+        if (cJSON_IsObject(platform)) {
+            const cJSON *sent_value = cJSON_GetObjectItemCaseSensitive(platform, "sent");
+            if (cJSON_IsNumber(sent_value) && sent_value->valuedouble > 0)
+                sent = static_cast<int>(sent_value->valuedouble);
+            const cJSON *req_value = cJSON_GetObjectItemCaseSensitive(platform, "requested_count");
+            if (cJSON_IsNumber(req_value) && req_value->valuedouble > requested)
+                requested = static_cast<int>(req_value->valuedouble);
+        }
+        if (requested <= sent) requested = sent + 1;
+        const char *cat = cJSON_IsString(category) ? category->valuestring : "platform_error";
+        if (cJSON_IsString(retry))
+            rclass = retry->valuestring;
+        else if (!strcmp(cat, "outcome_unknown"))
+            rclass = "unknown_outcome";
+        else if (!strcmp(cat, "temporarily_unavailable") || !strcmp(cat, "rate_limited"))
+            rclass = "safe";
+        if (!strcmp(cat, "outcome_unknown") && sent == 0) rclass = "unknown_outcome";
+        if (!strcmp(rclass, "safe_after_delay")) {
+            const cJSON *delay = cJSON_GetObjectItemCaseSensitive(body, "retry_after_ms");
+            if (!cJSON_IsNumber(delay) && error_copy) cJSON_AddNumberToObject(error_copy, "retry_after_ms", 1000);
+        }
+    }
+    const char *status_name = "failed";
+    if (status >= 200 && status < 300)
+        status_name = "sent";
+    else if (body && cJSON_IsObject(body)) {
+        const cJSON *category = cJSON_GetObjectItemCaseSensitive(body, "category");
+        const char *cat = cJSON_IsString(category) ? category->valuestring : "";
+        if (!strcmp(cat, "outcome_unknown") && sent == 0)
+            status_name = "unknown";
+        else if (sent > 0)
+            status_name = "partial";
+    }
+    if (!strcmp(status_name, "sent")) rclass = "never";
+    snprintf(hash_input, sizeof(hash_input), "%s|%s|%d", key, status_name, sent);
+    char digest[65];
+    Sha256Hex(hash_input, strlen(hash_input), digest);
+    char receipt_id[96];
+    snprintf(receipt_id, sizeof(receipt_id), "rcpt-wx-%.16s", digest);
+    cJSON_AddStringToObject(receipt, "receipt_id", receipt_id);
+    cJSON_AddStringToObject(receipt, "idempotency_key", key);
+    cJSON_AddStringToObject(receipt, "status", status_name);
+    cJSON_AddNumberToObject(receipt, "requested_count", requested);
+    cJSON_AddNumberToObject(receipt, "sent_count", sent);
+    cJSON_AddItemToObject(receipt, "message_ids", ids);
+    cJSON_AddStringToObject(receipt, "retry_class", rclass);
+    cJSON *session = cJSON_CreateObject();
+    if (session) {
+        cJSON_AddStringToObject(session, "id",
+                                request.session_id && *request.session_id ? request.session_id : "unknown");
+        cJSON_AddNumberToObject(session, "epoch", request.session_epoch ? request.session_epoch : 1);
+        cJSON_AddItemToObject(receipt, "session", session);
+    }
+    cJSON_AddNumberToObject(receipt, "sequence", static_cast<double>(request.sequence));
+    if (error_copy) {
+        cJSON_AddItemToObject(receipt, "error", error_copy);
+        const cJSON *diag = cJSON_GetObjectItemCaseSensitive(error_copy, "diagnostic_ref");
+        if (cJSON_IsString(diag)) cJSON_AddStringToObject(receipt, "diagnostic_ref", diag->valuestring);
+    }
+    return receipt;
+}
+
+Response ContractResponse(const Request &request, int status, const cJSON *body, const char *idem_key) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return {500, nullptr};
+    static unsigned long long seq = 0;
+    const char *key = idem_key && *idem_key ? idem_key : "";
+    char generated[96];
+    if (!*key) {
+        snprintf(generated, sizeof(generated), "wx:auto:%llu:%llu", WallNowMs(), ++seq);
+        key = generated;
+    }
+    cJSON *session = cJSON_CreateObject();
+    cJSON *payload = BuildReceipt(request, status, body, key);
+    if (!session || !payload) {
+        cJSON_Delete(root);
+        cJSON_Delete(session);
+        cJSON_Delete(payload);
+        return {500, nullptr};
+    }
+    cJSON_AddStringToObject(root, "contract", "satori-link/v1");
+    cJSON_AddStringToObject(root, "kind", "response");
+    cJSON_AddStringToObject(root, "layer", "standard");
+    cJSON_AddStringToObject(session, "id", request.session_id && *request.session_id ? request.session_id : "unknown");
+    cJSON_AddNumberToObject(session, "epoch", request.session_epoch ? request.session_epoch : 1);
+    cJSON_AddItemToObject(root, "session", session);
+    cJSON_AddNumberToObject(root, "sequence", static_cast<double>(request.sequence));
+    cJSON_AddNumberToObject(root, "timestamp_ms", static_cast<double>(WallNowMs()));
+    cJSON_AddStringToObject(root, "idempotency_key", key);
+    cJSON_AddItemToObject(root, "payload", payload);
+    return {200, root};
+}
+
 Response Call(void *, const Request &request) {
     const char *name = request.method->name;
     Store *store = LiveStore();
 
     if (!strcmp(name, "message.create")) {
         char *idem_key = IdemKey(request);
+        Response response{};
         if (idem_key) {
             int cached_status = 0;
             cJSON *cached = IdemLookup(idem_key, &cached_status);
             if (cached) {
-                free(idem_key);
-                return {cached_status, cached};
+                response = {cached_status, cached};
             }
         }
-        Response response = CreateMessages(request, store);
-        if (idem_key) {
-            IdemStore(idem_key, response.status, response.body);
-            free(idem_key);
+        if (!response.body) {
+            response = CreateMessages(request, store);
+            if (idem_key && ResponseSideEffect(response.status, response.body))
+                IdemStore(idem_key, response.status, response.body);
         }
-        return response;
+        if (!request.contract_mode) {
+            free(idem_key);
+            return response;
+        }
+        if (response.status == 400) {
+            free(idem_key);
+            return response;
+        }
+        Response wrapped = ContractResponse(request, response.status, response.body, idem_key ? idem_key : "");
+        free(idem_key);
+        cJSON_Delete(response.body);
+        return wrapped;
     }
 
     if (!strcmp(name, "message.delete")) {

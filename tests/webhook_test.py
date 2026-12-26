@@ -102,8 +102,8 @@ class WebHookTests(unittest.TestCase):
     def test_delivery_and_management(self):
         status, capabilities = wire.ServerTests.http(self, '/v1/internal/capabilities')
         self.assertEqual(status, 200)
-        self.assertTrue(capabilities['webhook'])
-        self.assertEqual(capabilities['webhooks'], 0)
+        self.assertTrue(capabilities['platform_extension']['webhook'])
+        self.assertEqual(capabilities['platform_extension']['webhooks'], 0)
         # Invalid registrations are rejected, including https (no TLS client here).
         self.assertEqual(self.api('webhook.create', {'url': 'not-a-url'})[0], 400)
         self.assertEqual(self.api('webhook.create', {'url': 'https://example.invalid/hook'})[0], 400)
@@ -111,7 +111,7 @@ class WebHookTests(unittest.TestCase):
         self.assertEqual(self.api('webhook.delete', {'url': self.recorder.url()})[0], 400)
         # Authenticated registration succeeds.
         self.assertEqual(self.api('webhook.create', {'url': self.recorder.url(), 'token': 'secret'})[0], 200)
-        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['webhooks'], 1)
+        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['platform_extension']['webhooks'], 1)
         # Login and message events are pushed with Satori-Opcode: 0.
         self.publish(self.login())
         self.publish(self.message())
@@ -132,7 +132,7 @@ class WebHookTests(unittest.TestCase):
         self.assertEqual(json.loads(records[2]['body']), {'proxy_urls': []})
         # Deletion stops delivery.
         self.assertEqual(self.api('webhook.delete', {'url': self.recorder.url()})[0], 200)
-        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['webhooks'], 0)
+        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['platform_extension']['webhooks'], 0)
         before = len(self.recorder.snapshot())
         self.publish(self.message())
         time.sleep(.4)
@@ -142,13 +142,13 @@ class WebHookTests(unittest.TestCase):
     def test_limit_and_duplicates(self):
         for i in range(4):
             self.assertEqual(self.api('webhook.create', {'url': self.recorder.url('/h%d' % i)})[0], 200)
-        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['webhooks'], 4)
+        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['platform_extension']['webhooks'], 4)
         self.assertEqual(self.api('webhook.create', {'url': self.recorder.url('/overflow')})[0], 400)
         # Re-registering an existing URL replaces it instead of growing the list.
         self.assertEqual(self.api('webhook.create', {'url': self.recorder.url('/h0'), 'token': 'again'})[0], 200)
-        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['webhooks'], 4)
+        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['platform_extension']['webhooks'], 4)
         self.assertEqual(self.api('webhook.delete', {'url': self.recorder.url('/h0')})[0], 200)
-        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['webhooks'], 3)
+        self.assertEqual(wire.ServerTests.http(self, '/v1/internal/capabilities')[1]['platform_extension']['webhooks'], 3)
 
     def test_disabled_without_registration(self):
         self.publish(self.login())

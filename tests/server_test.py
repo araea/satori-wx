@@ -117,7 +117,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 405)
         self.assertEqual((body['category'], body['retry_class']), ('unsupported', 'never'))
         status, body = self.http('/v1/login.get')
-        self.assertEqual(status, 400)
+        self.assertEqual(status, 403)
         self.assertEqual((body['category'], body['retry_class']), ('permission_denied', 'never'))
         h = {'Satori-Platform': 'wechat', 'Satori-User-ID': 'test'}
         status, body = self.http('/v1/login.get', headers=h)
@@ -127,7 +127,7 @@ class ServerTests(unittest.TestCase):
     def test_pat_endpoint(self):
         # The pat route follows the account rules of the rpc methods; without a backend
         # provider a known login would answer 501, and there is none in the bare hub.
-        self.assertEqual(self.http('/v1/internal/pat')[0], 400)  # missing login headers
+        self.assertEqual(self.http('/v1/internal/pat')[0], 403)  # no login exists -> login_not_found
         h = {'Satori-Platform': 'wechat', 'Satori-User-ID': 'test'}
         self.assertEqual(self.http('/v1/internal/pat', headers=h)[0], 403)  # unknown login
     def test_json_rejection(self):
@@ -163,19 +163,21 @@ class ServerTests(unittest.TestCase):
             w.upgrade()
             op, payload = w.identify()
             ready = json.loads(payload)
-            extension = ready['body'].pop('satori_wx')  # the process identity: an integer sequence and a session id
+            extension = ready['body'].pop('platform_extension')
             self.assertEqual(op, 1)
             self.assertEqual(ready['op'], 4)
             self.assertEqual(ready['body']['logins'], [])
             self.assertEqual(ready['body']['proxy_urls'], [])
             self.assertEqual(ready['body']['contract'], 'satori-link/v1')
-            self.assertEqual(ready['body']['session']['epoch'], int(extension['session_id']) // 1000)
+            self.assertEqual(ready['body']['kind'], 'ready')
+            self.assertEqual(ready['body']['payload']['ready'], True)
+            self.assertEqual(ready['body']['session']['id'], extension['session_id'])
+            self.assertEqual(ready['body']['session']['epoch'], extension['epoch'])
             self.assertEqual(ready['body']['sequence'], extension['sn'])
-            self.assertEqual(ready['body']['timestamp_ms'], int(extension['session_id']))
-            self.assertIsInstance(extension['sn'], int)  # never `1.79e+15`: integer parsers refuse floats
-            self.assertEqual(str(extension['sn']), payload.decode().split('"sn":')[1].split('}')[0])
+            self.assertEqual(ready['body']['timestamp_ms'], extension['sn'])
+            self.assertIsInstance(extension['sn'], int)
             w.send('{"op":1}')
-            self.assertEqual(w.receive(), (1, b'{"op":2}'))
+            self.assertEqual(w.receive(), (1, b'{"op":2,"body":{}}'))
             w.send(b'ping', op=9)
             self.assertEqual(w.receive(), (10, b'ping'))
             w.send(struct.pack('!H', 1000), op=8)
@@ -196,7 +198,8 @@ class ServerTests(unittest.TestCase):
             with Wire() as w:
                 w.upgrade(); ready = json.loads(w.identify(sn=sn)[1])
                 self.assertEqual(ready['op'], 4)
-                self.assertEqual(ready['body']['satori_wx']['session_id'].isdigit(), True)
+                self.assertEqual(ready['body']['payload']['resume']['accepted'], False)
+                self.assertEqual(len(ready['body']['session']['id']), 32)
     def test_repeated_identify(self):
         with Wire() as w:
             w.upgrade(); w.identify()
@@ -239,7 +242,7 @@ class ServerTests(unittest.TestCase):
         with Wire() as w:
             w.upgrade(); w.identify()
             w.sock.sendall(Wire.packet('{"op":1}') * 70)
-            for _ in range(70): self.assertEqual(w.receive(), (1, b'{"op":2}'))
+            for _ in range(70): self.assertEqual(w.receive(), (1, b'{"op":2,"body":{}}'))
     def test_partial_clients_do_not_block(self):
         sockets = [socket.create_connection(('127.0.0.1', PORT), timeout=3) for _ in range(3)]
         try:

@@ -472,7 +472,16 @@ char *AccountEvent(const char *type, const Account &account, int sn) {
             }
             cJSON_AddStringToObject(profile, "private_prefix", "");
             cJSON_AddStringToObject(profile, "group_prefix", "");
+            cJSON_AddNullToObject(profile, "avatar_template");
             cJSON_AddStringToObject(profile, "self_chat", "filehelper");
+            cJSON *official = cJSON_CreateArray();
+            if (official) {
+                cJSON_AddItemToArray(official, cJSON_CreateString("openim"));
+                cJSON_AddItemToArray(official, cJSON_CreateString("wechat"));
+                cJSON_AddItemToArray(official, cJSON_CreateString("gh_"));
+                cJSON_AddItemToObject(profile, "official_prefixes", official);
+            }
+            cJSON_AddItemToObject(profile, "official_numeric_prefixes", cJSON_CreateArray());
         }
         cJSON *user = cJSON_CreateObject();
         if (!user) {

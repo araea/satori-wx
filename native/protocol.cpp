@@ -1,4 +1,5 @@
 #include "protocol.h"
+#include "media.h"
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -6,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -19,11 +21,19 @@ StateListener g_state_listener = nullptr;
 pthread_mutex_t g_login_mu = PTHREAD_MUTEX_INITIALIZER;
 char g_primary_id[128] = {};
 char g_primary_name[128] = {};
+char g_session_dir[1024] = {};
 } // namespace
 bool ServerReady() { return __atomic_load_n(&g_server_ready, __ATOMIC_RELAXED); }
 void SetServerReady(bool ready) { __atomic_store_n(&g_server_ready, ready, __ATOMIC_RELAXED); }
 bool ModuleEnabled() { return __atomic_load_n(&g_module_enabled, __ATOMIC_RELAXED); }
 void SetModuleEnabled(bool enabled) { __atomic_store_n(&g_module_enabled, enabled, __ATOMIC_RELAXED); }
+
+void SetSessionDir(const char *dir) {
+    if (!dir || !*dir || strlen(dir) >= sizeof(g_session_dir)) return;
+    pthread_mutex_lock(&g_login_mu);
+    snprintf(g_session_dir, sizeof(g_session_dir), "%s", dir);
+    pthread_mutex_unlock(&g_login_mu);
+}
 
 void SetStateListener(StateListener listener) { g_state_listener = listener; }
 void NotifyStateChanged() {
@@ -190,6 +200,7 @@ const Method kInternalMethods[] = {
     {"internal/contact.search", "query:s limit:?n", false},
     {"internal/guild.announcement", "guild_id:s", false},
     {"internal/request.list", "kind:?s limit:?n", false},
+    {"internal/media.info", "uri:s", false},
 };
 const size_t kInternalMethodCount = sizeof(kInternalMethods) / sizeof(kInternalMethods[0]);
 // Not a standard method, so outside kMethods (and login.features): the same name and answer as
@@ -918,8 +929,9 @@ char *Take(EventBus *bus, bool *meta) {
 }
 struct Hub {
     cJSON *meta;
-    // Contract session epoch is a bounded monotonic wall-clock epoch. `epoch` remains the
-    // disjoint sequence floor used by the legacy Satori replay implementation.
+    char session_id[40];
+    // Persistent monotonic session epoch; `epoch` remains the disjoint sequence floor used
+    // by the replay history cursor.
     uint32_t session_epoch;
     uint64_t epoch, latest, floor, lost_through;
     unsigned head, count;
@@ -940,13 +952,61 @@ Hub *CreateHub() {
     }
     timespec ts{};
     clock_gettime(CLOCK_REALTIME, &ts);
-    // Disjoint practical sequence ranges across process restarts (a restart takes far longer
-    // than the events of one millisecond). Milliseconds, not microseconds: cJSON prints a
-    // double with 15 significant digits when that round-trips, so a 16-digit sequence ending in
-    // 0 came out as `1.7907233899972e+15`, a float that integer parsers such as serde_json's
-    // `as_i64()` refuse. Thirteen digits always print as plain integers.
-    hub->session_epoch = static_cast<uint32_t>(ts.tv_sec);
-    if (hub->session_epoch == 0) hub->session_epoch = 1;
+    uint32_t previous = 0;
+    char dir[1024] = {};
+    pthread_mutex_lock(&g_login_mu);
+    snprintf(dir, sizeof(dir), "%s", g_session_dir);
+    pthread_mutex_unlock(&g_login_mu);
+    if (*dir) {
+        char path[1200];
+        snprintf(path, sizeof(path), "%s/session-epoch", dir);
+        FILE *file = fopen(path, "r");
+        if (file) {
+            unsigned long value = 0;
+            if (fscanf(file, "%lu", &value) == 1 && value <= 0xffffffffUL) previous = static_cast<uint32_t>(value);
+            fclose(file);
+        }
+    }
+    uint32_t wall = static_cast<uint32_t>(ts.tv_sec);
+    if (!wall) wall = 1;
+    hub->session_epoch = previous >= wall ? previous + 1 : wall;
+    if (!hub->session_epoch) hub->session_epoch = 1;
+    if (*dir) {
+        char path[1200], tmp[1240];
+        snprintf(path, sizeof(path), "%s/session-epoch", dir);
+        snprintf(tmp, sizeof(tmp), "%s/.session-epoch-%d", dir, static_cast<int>(getpid()));
+        FILE *file = fopen(tmp, "w");
+        if (file) {
+            fprintf(file, "%u\n", hub->session_epoch);
+            fclose(file);
+            chmod(tmp, 0600);
+            rename(tmp, path);
+        }
+    }
+    unsigned char random[16] = {};
+    const int rfd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (rfd >= 0) {
+        ssize_t got = 0;
+        while (got < 16) {
+            const ssize_t n = read(rfd, random + got, 16 - static_cast<size_t>(got));
+            if (n <= 0) break;
+            got += n;
+        }
+        close(rfd);
+    }
+    static unsigned counter = 0;
+    if (!random[0]) {
+        uint64_t fallback =
+            (static_cast<uint64_t>(getpid()) << 32) ^ (static_cast<uint64_t>(ts.tv_nsec) << 8) ^ (++counter);
+        for (int i = 0; i < 16; ++i) random[i] = static_cast<unsigned char>(fallback >> ((i % 8) * 8));
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) {
+        hub->session_id[i * 2] = hex[random[i] >> 4];
+        hub->session_id[i * 2 + 1] = hex[random[i] & 15];
+    }
+    hub->session_id[32] = 0;
+    // Disjoint practical sequence ranges across process restarts.
     hub->epoch = static_cast<uint64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
     hub->latest = hub->floor = hub->lost_through = hub->epoch;
     return hub;
@@ -958,28 +1018,55 @@ void DestroyHub(Hub *hub) {
     free(hub);
 }
 const cJSON *Meta(Hub *hub) { return hub->meta; }
-cJSON *ReadyBody(Hub *hub) {
+const char *SessionId(Hub *hub) { return hub ? hub->session_id : ""; }
+uint32_t SessionEpoch(Hub *hub) { return hub ? hub->session_epoch : 0; }
+
+cJSON *ReadyBody(Hub *hub, const cJSON *capabilities, bool has_resume, bool resume_accepted, uint64_t resume_after) {
     cJSON *body = cJSON_Duplicate(hub->meta, true);
+    if (!body) return nullptr;
+    cJSON *payload = cJSON_CreateObject();
+    cJSON *contract_session = cJSON_CreateObject();
+    cJSON *resume = cJSON_CreateObject();
     cJSON *extension = cJSON_CreateObject();
-    if (!body || !extension) {
+    if (!payload || !contract_session || !resume || !extension) {
         cJSON_Delete(body);
+        cJSON_Delete(payload);
+        cJSON_Delete(contract_session);
+        cJSON_Delete(resume);
         cJSON_Delete(extension);
         return nullptr;
     }
-    char session[24];
-    snprintf(session, sizeof(session), "%llu", static_cast<unsigned long long>(hub->epoch));
-    cJSON *contract_session = cJSON_CreateObject();
-    if (!contract_session || !cJSON_AddStringToObject(body, "contract", "satori-link/v1") ||
-        !cJSON_AddStringToObject(extension, "session_id", session) ||
-        !cJSON_AddNumberToObject(extension, "sn", static_cast<double>(hub->latest)) ||
-        !cJSON_AddNumberToObject(contract_session, "epoch", static_cast<double>(hub->session_epoch)) ||
-        !cJSON_AddStringToObject(contract_session, "id", session) ||
-        !cJSON_AddItemToObject(body, "session", contract_session) ||
-        !cJSON_AddNumberToObject(body, "sequence", static_cast<double>(hub->latest)) ||
-        !cJSON_AddNumberToObject(body, "timestamp_ms", static_cast<double>(hub->epoch)) ||
-        !cJSON_AddItemToObject(body, "satori_wx", extension)) {
+    const cJSON *logins = Item(body, "logins");
+    const char *reason = !has_resume ? "fresh" : (resume_accepted ? "" : "session_or_gap");
+    bool ok = cJSON_AddStringToObject(body, "contract", "satori-link/v1") &&
+              cJSON_AddStringToObject(body, "kind", "ready") && cJSON_AddStringToObject(body, "layer", "standard") &&
+              cJSON_AddNumberToObject(contract_session, "epoch", static_cast<double>(hub->session_epoch)) &&
+              cJSON_AddStringToObject(contract_session, "id", hub->session_id) &&
+              cJSON_AddItemToObject(body, "session", contract_session) &&
+              cJSON_AddNumberToObject(body, "sequence", static_cast<double>(hub->latest)) &&
+              cJSON_AddNumberToObject(body, "timestamp_ms", static_cast<double>(hub->epoch)) &&
+              cJSON_AddBoolToObject(payload, "ready", true) && logins &&
+              cJSON_AddItemToObject(payload, "logins", cJSON_Duplicate(logins, true)) &&
+              cJSON_AddItemToObject(payload, "capabilities",
+                                    capabilities && cJSON_IsObject(capabilities) ? cJSON_Duplicate(capabilities, true)
+                                                                                 : cJSON_CreateObject()) &&
+              cJSON_AddBoolToObject(resume, "accepted", has_resume && resume_accepted) &&
+              cJSON_AddNumberToObject(resume, "after_sequence", static_cast<double>(has_resume ? resume_after : 0)) &&
+              ((!reason || !*reason) || cJSON_AddStringToObject(resume, "reason", reason)) &&
+              cJSON_AddItemToObject(payload, "resume", resume) && cJSON_AddItemToObject(body, "payload", payload) &&
+              capabilities && cJSON_AddItemToObject(body, "capabilities", cJSON_Duplicate(capabilities, true));
+    if (ok) {
+        cJSON_AddStringToObject(extension, "session_id", hub->session_id);
+        cJSON_AddNumberToObject(extension, "sn", static_cast<double>(hub->latest));
+        cJSON_AddNumberToObject(extension, "epoch", static_cast<double>(hub->session_epoch));
+        cJSON_AddItemToObject(body, "platform_extension", extension);
+    }
+    if (!ok) {
+        if (payload->string == nullptr && body->child != nullptr) {
+            // payload may already have been attached; delete only if detached.
+        }
+        // cJSON ownership is transferred once added; deleting body frees attached children.
         cJSON_Delete(body);
-        cJSON_Delete(extension);
         return nullptr;
     }
     return body;
@@ -994,6 +1081,7 @@ const cJSON *FindLogin(Hub *hub, const char *platform, const char *user) {
     return nullptr;
 }
 uint64_t Latest(Hub *hub) { return hub->latest; }
+unsigned HistorySize(Hub *hub) { return hub ? hub->count : 0; }
 bool CanResume(Hub *hub, uint64_t sn) {
     return sn == 0 ? hub->floor == hub->epoch : sn >= hub->floor && sn <= hub->latest;
 }
@@ -1038,6 +1126,128 @@ char *Envelope(int op, const cJSON *body) {
     cJSON_Delete(root);
     return text;
 }
+namespace {
+struct CanonicalBuffer {
+    char *data = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    bool reserve(size_t extra) {
+        if (len + extra + 1 <= cap) return true;
+        size_t capacity = cap ? cap : 1024;
+        while (capacity < len + extra + 1) capacity *= 2;
+        char *grown = static_cast<char *>(realloc(data, capacity));
+        if (!grown) return false;
+        data = grown;
+        cap = capacity;
+        return true;
+    }
+    void append(const char *text, size_t size) {
+        if (!reserve(size)) return;
+        memcpy(data + len, text, size);
+        len += size;
+        data[len] = 0;
+    }
+    void append(const char *text) { append(text, strlen(text)); }
+    void push(char ch) {
+        if (!reserve(1)) return;
+        data[len++] = ch;
+        data[len] = 0;
+    }
+};
+void CanonicalAppendString(CanonicalBuffer *out, const char *text) {
+    out->push('"');
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(text ? text : ""); *p; ++p) {
+        switch (*p) {
+            case '"': out->append("\\\""); break;
+            case '\\': out->append("\\\\"); break;
+            case '\b': out->append("\\b"); break;
+            case '\f': out->append("\\f"); break;
+            case '\n': out->append("\\n"); break;
+            case '\r': out->append("\\r"); break;
+            case '\t': out->append("\\t"); break;
+            default:
+                if (*p < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", *p);
+                    out->append(buf);
+                } else {
+                    out->push(static_cast<char>(*p));
+                }
+        }
+    }
+    out->push('"');
+}
+int CompareFields(const void *left, const void *right) {
+    const cJSON *a = *static_cast<const cJSON *const *>(left);
+    const cJSON *b = *static_cast<const cJSON *const *>(right);
+    return strcmp(a->string ? a->string : "", b->string ? b->string : "");
+}
+void CanonicalAppend(CanonicalBuffer *out, const cJSON *node, bool skip_digest) {
+    if (!node) {
+        out->append("null");
+        return;
+    }
+    if (cJSON_IsObject(node)) {
+        size_t count = 0;
+        for (const cJSON *child = node->child; child; child = child->next) ++count;
+        const cJSON **fields = count ? static_cast<const cJSON **>(malloc(count * sizeof(*fields))) : nullptr;
+        size_t used = 0;
+        for (const cJSON *child = node->child; child; child = child->next) {
+            if (skip_digest && child->string && !strcmp(child->string, "digest")) continue;
+            if (fields) fields[used++] = child;
+        }
+        if (used > 1) qsort(fields, used, sizeof(*fields), CompareFields);
+        out->push('{');
+        for (size_t i = 0; i < used; ++i) {
+            if (i) out->push(',');
+            CanonicalAppendString(out, fields[i]->string ? fields[i]->string : "");
+            out->push(':');
+            CanonicalAppend(out, fields[i], false);
+        }
+        out->push('}');
+        free(fields);
+    } else if (cJSON_IsArray(node)) {
+        out->push('[');
+        bool first = true;
+        for (const cJSON *child = node->child; child; child = child->next) {
+            if (!first) out->push(',');
+            first = false;
+            CanonicalAppend(out, child, false);
+        }
+        out->push(']');
+    } else if (cJSON_IsString(node)) {
+        CanonicalAppendString(out, node->valuestring);
+    } else if (cJSON_IsBool(node)) {
+        out->append(cJSON_IsTrue(node) ? "true" : "false");
+    } else if (cJSON_IsNull(node)) {
+        out->append("null");
+    } else if (cJSON_IsNumber(node)) {
+        const double value = node->valuedouble;
+        if (isfinite(value) && floor(value) == value && fabs(value) <= 9007199254740991.0) {
+            char buf[40];
+            snprintf(buf, sizeof(buf), "%.0f", value);
+            out->append(buf);
+        } else {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%.17g", value);
+            out->append(buf);
+        }
+    } else {
+        out->append("null");
+    }
+}
+} // namespace
+
+void CapabilityDigest(const cJSON *value, char out[65]) {
+    if (!out) return;
+    out[0] = 0;
+    if (!value || !cJSON_IsObject(value)) return;
+    CanonicalBuffer canonical;
+    CanonicalAppend(&canonical, value, true);
+    if (canonical.data) Sha256Hex(canonical.data, canonical.len, out);
+    free(canonical.data);
+}
+
 char *EnvelopeBody(const char *signal) {
     if (!signal) return nullptr;
     cJSON *root = cJSON_Parse(signal);
@@ -1134,14 +1344,22 @@ char *Apply(Hub *hub, const char *json, bool meta) {
     }
     // Versioned contract metadata is additive to the Satori v1 event body. Legacy clients keep
     // reading `sn`/`timestamp`; contract-aware hosts use the explicit units and session epoch.
-    char session[24];
-    snprintf(session, sizeof(session), "%llu", static_cast<unsigned long long>(hub->epoch));
+    const cJSON *ev_login = Item(body, "login");
+    const cJSON *ev_user = ev_login ? Item(ev_login, "user") : nullptr;
+    const char *ev_platform =
+        ev_login && cJSON_IsString(Item(ev_login, "platform")) ? Item(ev_login, "platform")->valuestring : "";
+    const char *ev_self = ev_user && cJSON_IsString(Item(ev_user, "id")) ? Item(ev_user, "id")->valuestring : "";
+    char event_id[420];
+    snprintf(event_id, sizeof(event_id), "%s:%s:%llu:%s", ev_platform, ev_self,
+             static_cast<unsigned long long>(hub->latest + 1), type->valuestring);
     cJSON *contract_session = cJSON_CreateObject();
     if (!contract_session || !cJSON_AddStringToObject(body, "contract", "satori-link/v1") ||
+        !cJSON_AddStringToObject(body, "kind", "event") || !cJSON_AddStringToObject(body, "layer", "standard") ||
+        !cJSON_AddStringToObject(body, "event_id", event_id) ||
         !cJSON_AddNumberToObject(body, "sequence", static_cast<double>(hub->latest + 1)) ||
         !cJSON_AddNumberToObject(body, "timestamp_ms", Item(body, "timestamp")->valuedouble) ||
         !cJSON_AddNumberToObject(contract_session, "epoch", static_cast<double>(hub->session_epoch)) ||
-        !cJSON_AddStringToObject(contract_session, "id", session) ||
+        !cJSON_AddStringToObject(contract_session, "id", hub->session_id) ||
         !cJSON_AddItemToObject(body, "session", contract_session)) {
         cJSON_Delete(contract_session);
         cJSON_Delete(body);

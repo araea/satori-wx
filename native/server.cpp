@@ -1,4 +1,6 @@
 #include "server.h"
+#include "media.h"
+#include "wx_paths.h"
 #include "protocol.h"
 #include "multipart.h"
 #include "stealth.h"
@@ -64,11 +66,22 @@ constexpr size_t kOutputMax = 4u << 20;
 constexpr size_t kOutputSoft = 256u << 10;
 constexpr size_t kChunk = 64u << 10;
 constexpr int kClients = 32;
-constexpr int64_t kRequestMs = 10000, kHeartbeatMs = 30000, kStreamMs = 20000;
+constexpr int64_t kRequestMs = 10000, kHeartbeatMs = 20000, kHeartbeatTimeoutMs = 45000, kStreamMs = 20000;
 // Registered by the module; null in tests and standalone tools.
 StatusProvider g_status_provider = nullptr;
 PatProvider g_pat_provider = nullptr;
 MediaResolver g_media_resolver = nullptr;
+WebHooks *g_hooks = nullptr;
+const Backend *g_backend = nullptr;
+bool g_has_token = false;
+uint64_t g_started_epoch_ms = 0;
+uint64_t g_ws_pings = 0, g_ws_pongs = 0, g_ws_reaped = 0, g_last_pong_ms = 0;
+cJSON *BuildCapabilityObject(Hub *hub);
+uint64_t WallMs() {
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
+}
 // Buffers are heap-allocated per connection and freed on Drop: eight fixed 60 KiB structs sat
 // resident for the life of WeChat, and none of them could hold a real upload or a real image.
 struct Client {
@@ -78,7 +91,7 @@ struct Client {
     // Set while a deferred RPC owns this response: the event loop must not parse another HTTP
     // request on this connection, and a completion is accepted only for this exact job.
     uint64_t async_id;
-    int64_t deadline;
+    int64_t deadline, next_ping;
     uint64_t cursor, replay_until;
     size_t used, pending, sent, fragments;
     size_t input_capacity, output_capacity;
@@ -118,6 +131,11 @@ struct RpcJob {
     cJSON *body;
     char platform[64];
     char user[160];
+    bool contract_mode;
+    char idem_header[384];
+    char session_id[48];
+    uint32_t session_epoch;
+    uint64_t sequence;
 };
 struct RpcDone {
     uint64_t id;
@@ -175,7 +193,16 @@ void RpcWorker() {
         --g_rpc_count;
         pthread_mutex_unlock(&g_rpc_mu);
 
-        const Request request{job.method, job.platform, job.user, job.body, "", nullptr, 0, nullptr};
+        Request request{};
+        request.method = job.method;
+        request.platform = job.platform;
+        request.user = job.user;
+        request.params = job.body;
+        request.contract_mode = job.contract_mode;
+        request.idempotency_key = job.idem_header[0] ? job.idem_header : nullptr;
+        request.session_id = job.session_id[0] ? job.session_id : "unknown";
+        request.session_epoch = job.session_epoch ? job.session_epoch : 1;
+        request.sequence = job.sequence;
         Response response = job.backend->call(job.backend->context, request);
         int status = response.status >= 200 && response.status <= 599 ? response.status : 500;
         char *body = response.body ? cJSON_PrintUnformatted(response.body) : nullptr;
@@ -201,7 +228,8 @@ void RpcWorker() {
     }
 }
 bool RpcSubmit(const Client &c, const Backend *backend, const Method *method, cJSON *body, const char *platform,
-               const char *user, uint64_t *id) {
+               const char *user, bool contract_mode, const char *idem_header, const char *session_id,
+               uint32_t session_epoch, uint64_t sequence, uint64_t *id) {
     pthread_mutex_lock(&g_rpc_mu);
     const bool started = g_rpc_started || RpcPoolStart();
     if (!started || g_rpc_count == kRpcJobs) {
@@ -217,6 +245,11 @@ bool RpcSubmit(const Client &c, const Backend *backend, const Method *method, cJ
     job.body = body;
     snprintf(job.platform, sizeof(job.platform), "%s", platform ? platform : "");
     snprintf(job.user, sizeof(job.user), "%s", user ? user : "");
+    job.contract_mode = contract_mode;
+    snprintf(job.idem_header, sizeof(job.idem_header), "%s", idem_header ? idem_header : "");
+    snprintf(job.session_id, sizeof(job.session_id), "%s", session_id ? session_id : "");
+    job.session_epoch = session_epoch;
+    job.sequence = sequence;
     ++g_rpc_count;
     *id = job.id;
     pthread_cond_signal(&g_rpc_cond);
@@ -450,9 +483,74 @@ int ParseRange(const char *header, uint64_t size, uint64_t *first, uint64_t *las
     *last = b >= size ? size - 1 : b;
     return 1;
 }
+struct MediaHeaders {
+    const char *owner_login = "";
+    const char *filename = "";
+    const char *sha256 = "";
+    uint64_t expires_at_ms = 0;
+    uint64_t ttl_ms = 0;
+    uint64_t max_bytes = 0;
+    bool range = true;
+    bool streaming = true;
+};
+struct ShaCacheEntry {
+    char path[1200];
+    int64_t mtime;
+    uint64_t size;
+    char sha[65];
+};
+pthread_mutex_t g_sha_mu = PTHREAD_MUTEX_INITIALIZER;
+ShaCacheEntry g_sha_cache[128];
+int g_sha_next = 0;
+const char *CachedFileSha(const char *path, const struct stat &info) {
+    pthread_mutex_lock(&g_sha_mu);
+    for (const auto &entry : g_sha_cache) {
+        if (entry.sha[0] && !strcmp(entry.path, path) && entry.size == static_cast<uint64_t>(info.st_size) &&
+            entry.mtime == static_cast<int64_t>(info.st_mtime)) {
+            static thread_local char out[65];
+            memcpy(out, entry.sha, 65);
+            pthread_mutex_unlock(&g_sha_mu);
+            return out;
+        }
+    }
+    pthread_mutex_unlock(&g_sha_mu);
+    char sha[65] = {};
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0) {
+        Sha256Ctx ctx;
+        Sha256Init(&ctx);
+        char buf[64 * 1024];
+        for (;;) {
+            const ssize_t n = read(fd, buf, sizeof(buf));
+            if (n <= 0) break;
+            Sha256Update(&ctx, buf, static_cast<size_t>(n));
+        }
+        close(fd);
+        unsigned char digest[32];
+        Sha256Final(&ctx, digest);
+        static const char hex[] = "0123456789abcdef";
+        for (int i = 0; i < 32; ++i) {
+            sha[i * 2] = hex[digest[i] >> 4];
+            sha[i * 2 + 1] = hex[digest[i] & 15];
+        }
+        sha[64] = 0;
+    }
+    pthread_mutex_lock(&g_sha_mu);
+    auto &slot = g_sha_cache[g_sha_next];
+    g_sha_next = (g_sha_next + 1) % 128;
+    snprintf(slot.path, sizeof(slot.path), "%s", path);
+    slot.mtime = static_cast<int64_t>(info.st_mtime);
+    slot.size = static_cast<uint64_t>(info.st_size);
+    memcpy(slot.sha, sha, sizeof(slot.sha));
+    static thread_local char out[65];
+    memcpy(out, sha, 65);
+    pthread_mutex_unlock(&g_sha_mu);
+    return out;
+}
 // Answers with the header now and streams the body from `fd` as the socket drains. Takes
 // ownership of `fd`. `range` is the raw Range header value (or empty).
-void StreamFile(Client &c, int fd, const char *content_type, const char *range, bool head) {
+void StreamFile(Client &c, int fd, const char *content_type, const char *range, bool head,
+                const MediaHeaders &meta = MediaHeaders{}) {
     struct stat info{};
     if (fstat(fd, &info) || !S_ISREG(info.st_mode)) {
         close(fd);
@@ -464,27 +562,69 @@ void StreamFile(Client &c, int fd, const char *content_type, const char *range, 
     const int ranged = ParseRange(range, size, &first, &last);
     if (ranged < 0) {
         close(fd);
-        char header[256];
+        static const char body[] = ERROR_INVALID_TARGET_BODY("range_not_satisfiable", "range not satisfiable");
+        char header[512];
         const int n = snprintf(header, sizeof(header),
-                               "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%llu\r\n"
-                               "Content-Length: 0\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
-                               static_cast<unsigned long long>(size));
-        Queue(c, header, n);
+                               "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: application/json\r\n"
+                               "Content-Range: bytes */%llu\r\nContent-Length: %zu\r\nConnection: close\r\n"
+                               "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+                               static_cast<unsigned long long>(size), sizeof(body) - 1);
+        if (Queue(c, header, static_cast<size_t>(n))) Queue(c, body, sizeof(body) - 1);
         c.closing = true;
         return;
     }
     const uint64_t length = size ? last - first + 1 : 0;
-    char header[512];
+    TempStoreNoteServed(length);
+    char header[2048];
     int n = snprintf(header, sizeof(header),
                      "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %llu\r\n"
-                     "Accept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
-                     "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n",
-                     ranged ? "206 Partial Content" : "200 OK", content_type, static_cast<unsigned long long>(length));
-    if (ranged)
+                     "Accept-Ranges: %s\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
+                     "Cache-Control: private, max-age=60\r\nAccess-Control-Allow-Origin: *\r\n",
+                     ranged ? "206 Partial Content" : "200 OK", content_type, static_cast<unsigned long long>(length),
+                     meta.range ? "bytes" : "none");
+    if (ranged && meta.range)
         n += snprintf(header + n, sizeof(header) - static_cast<size_t>(n), "Content-Range: bytes %llu-%llu/%llu\r\n",
                       static_cast<unsigned long long>(first), static_cast<unsigned long long>(last),
                       static_cast<unsigned long long>(size));
-    n += snprintf(header + n, sizeof(header) - static_cast<size_t>(n), "\r\n");
+    if (meta.owner_login && *meta.owner_login)
+        n += snprintf(header + n, sizeof(header) - static_cast<size_t>(n), "X-Media-Owner: %s\r\n", meta.owner_login);
+    if (meta.sha256 && *meta.sha256) {
+        n += snprintf(header + n, sizeof(header) - static_cast<size_t>(n), "X-Media-Sha256: %s\r\nETag: \"%s\"\r\n",
+                      meta.sha256, meta.sha256);
+    }
+    if (meta.filename && *meta.filename) {
+        n += snprintf(header + n, sizeof(header) - static_cast<size_t>(n),
+                      "Content-Disposition: inline; filename*=UTF-8''");
+        for (const unsigned char *p = reinterpret_cast<const unsigned char *>(meta.filename);
+             *p && static_cast<size_t>(n) + 4 < sizeof(header); ++p) {
+            if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '.' ||
+                *p == '_' || *p == '-') {
+                header[n++] = static_cast<char>(*p);
+            } else {
+                n += snprintf(header + n, sizeof(header) - static_cast<size_t>(n), "%%%02X", *p);
+            }
+        }
+        if (static_cast<size_t>(n) + 2 < sizeof(header)) {
+            header[n++] = '\r';
+            header[n++] = '\n';
+        }
+    }
+    if (meta.expires_at_ms)
+        n += snprintf(header + n, sizeof(header) - static_cast<size_t>(n), "X-Media-Expires-At-Ms: %llu\r\n",
+                      static_cast<unsigned long long>(meta.expires_at_ms));
+    if (meta.ttl_ms)
+        n += snprintf(header + n, sizeof(header) - static_cast<size_t>(n), "X-Media-Ttl-Ms: %llu\r\n",
+                      static_cast<unsigned long long>(meta.ttl_ms));
+    if (meta.max_bytes)
+        n += snprintf(header + n, sizeof(header) - static_cast<size_t>(n), "X-Media-Max-Bytes: %llu\r\n",
+                      static_cast<unsigned long long>(meta.max_bytes));
+    if (static_cast<size_t>(n) + 2 < sizeof(header)) {
+        header[n++] = '\r';
+        header[n++] = '\n';
+        header[n] = 0;
+    } else {
+        n = -1;
+    }
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(header) || !Queue(c, header, static_cast<size_t>(n))) {
         close(fd);
         return;
@@ -565,25 +705,54 @@ void Proxy(Client &c, Hub *hub, const char *raw_url, const char *range, bool hea
         if (!strncmp(path, "_tmp/", 5)) {
             const TempFile *file = TempStoreGet(path + 5);
             if (!file) {
-                RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("not_found", "not found"));
+                if (TempStoreRecentlyExpired(path + 5))
+                    RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("media_expired", "media expired"));
+                else
+                    RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("media_not_found", "media not found"));
                 return;
             }
             const int fd = open(file->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
             if (fd < 0) {
-                RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("not_found", "not found"));
+                RawJson(c, 404, "Not Found",
+                        ERROR_INVALID_TARGET_BODY("media_not_found", "media not found or expired"));
                 return;
             }
-            StreamFile(c, fd, file->content_type, range, head);
+            char owner_login[256];
+            snprintf(owner_login, sizeof(owner_login), "%s:%s", platform_buf, user_buf);
+            MediaHeaders meta;
+            meta.owner_login = owner_login;
+            meta.filename = file->original;
+            meta.sha256 = file->sha256;
+            meta.expires_at_ms = file->expires_at_ms;
+            meta.ttl_ms = file->ttl_ms;
+            meta.max_bytes = 1ull << 30;
+            StreamFile(c, fd, file->content_type, range, head, meta);
             return;
         }
         MediaFile media;
         if (g_media_resolver && g_media_resolver(user_buf, path, &media)) {
             const int fd = open(media.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
             if (fd < 0) {
-                RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("not_found", "not found"));
+                RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("media_not_found", "media not found"));
                 return;
             }
-            StreamFile(c, fd, media.content_type, range, head);
+            struct stat st{};
+            char owner_login[256], filename[300], sha[65] = {};
+            snprintf(owner_login, sizeof(owner_login), "%s:%s", platform_buf, user_buf);
+            const char *base = strrchr(media.path, '/');
+            snprintf(filename, sizeof(filename), "%s", base ? base + 1 : media.path);
+            if (!fstat(fd, &st)) {
+                const char *cached = CachedFileSha(media.path, st);
+                if (cached && *cached) snprintf(sha, sizeof(sha), "%s", cached);
+            }
+            MediaHeaders meta;
+            meta.owner_login = owner_login;
+            meta.filename = filename;
+            meta.sha256 = sha;
+            meta.max_bytes = 1ull << 30;
+            meta.ttl_ms = 604800000ull;
+            meta.expires_at_ms = WallMs() + meta.ttl_ms;
+            StreamFile(c, fd, media.content_type, range, head, meta);
             return;
         }
         RawJson(c, 404, "Not Found", ERROR_UNSUPPORTED_BODY("unknown_internal_route", "unknown internal route"));
@@ -617,6 +786,53 @@ bool ValidLoginPart(const char *id, size_t capacity = 128) {
     }
     return true;
 }
+cJSON *MediaRefForTemp(const char *platform, const char *user, const char *stored, const char *uri) {
+    const TempFile *file = TempStoreGet(stored);
+    if (!file) return nullptr;
+    cJSON *media = cJSON_CreateObject();
+    if (!media) return nullptr;
+    char owner[256];
+    snprintf(owner, sizeof(owner), "%s:%s", platform, user);
+    cJSON_AddStringToObject(media, "uri", uri);
+    cJSON_AddStringToObject(media, "owner_login", owner);
+    cJSON_AddStringToObject(
+        media, "mime", file->content_type && *file->content_type ? file->content_type : "application/octet-stream");
+    cJSON_AddStringToObject(media, "filename", file->original && *file->original ? file->original : stored);
+    cJSON_AddNumberToObject(media, "size_bytes", static_cast<double>(file->size));
+    if (file->sha256 && *file->sha256) cJSON_AddStringToObject(media, "sha256", file->sha256);
+    cJSON_AddNumberToObject(media, "max_bytes", static_cast<double>(1ull << 30));
+    cJSON_AddBoolToObject(media, "streaming", true);
+    cJSON_AddBoolToObject(media, "range", true);
+    cJSON_AddNumberToObject(media, "ttl_ms", static_cast<double>(file->ttl_ms));
+    cJSON_AddNumberToObject(media, "expires_at_ms", static_cast<double>(file->expires_at_ms));
+    return media;
+}
+
+void AddUploadResult(cJSON *result, const char *platform, const char *user, const char *field, const char *stored) {
+    char url[512];
+    snprintf(url, sizeof(url), "internal:%s/%s/_tmp/%s", platform, user, stored);
+    cJSON_AddStringToObject(result, field, url);
+    cJSON *media = MediaRefForTemp(platform, user, stored, url);
+    if (media) {
+        char media_key[128];
+        snprintf(media_key, sizeof(media_key), "%s__media", field);
+        cJSON_AddItemToObject(result, media_key, media);
+    }
+    cJSON *files = cJSON_GetObjectItemCaseSensitive(result, "files");
+    if (!cJSON_IsObject(files)) {
+        files = cJSON_AddObjectToObject(result, "files");
+    }
+    if (files) {
+        cJSON *entry = cJSON_CreateObject();
+        if (entry) {
+            cJSON_AddStringToObject(entry, "url", url);
+            cJSON *copy = MediaRefForTemp(platform, user, stored, url);
+            if (copy) cJSON_AddItemToObject(entry, "media", copy);
+            cJSON_AddItemToObject(files, field, entry);
+        }
+    }
+}
+
 void Upload(Client &c, const char *platform, const char *user, const Multipart *uploads) {
     if (!uploads || !uploads->count || !ValidLoginPart(platform) || !ValidLoginPart(user)) {
         Reply(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_upload", "invalid upload"));
@@ -639,13 +855,7 @@ void Upload(Client &c, const char *platform, const char *user, const Multipart *
             Reply(c, 500, "Internal Server Error", ERROR_BODY("upload_failed", "upload failed"));
             return;
         }
-        char url[512];
-        snprintf(url, sizeof(url), "internal:%s/%s/_tmp/%s", platform, user, name);
-        if (!cJSON_AddStringToObject(result, part.name, url)) {
-            cJSON_Delete(result);
-            Reply(c, 500, "Internal Server Error", ERROR_BODY("internal_error", "internal error"));
-            return;
-        }
+        AddUploadResult(result, platform, user, part.name, name);
     }
     char *text = cJSON_PrintUnformatted(result);
     cJSON_Delete(result);
@@ -664,42 +874,64 @@ void Signal(Client &c, const char *data, size_t size, const Config &config, Hub 
     }
     const cJSON *op = cJSON_GetObjectItemCaseSensitive(root, "op");
     const cJSON *body = cJSON_GetObjectItemCaseSensitive(root, "body");
-    if (!cJSON_IsNumber(op))
+    if (!cJSON_IsNumber(op)) {
         Close(c, 4000);
-    else if (op->valuedouble == 3 && !c.identified && cJSON_IsObject(body)) {
+    } else if (op->valuedouble == 3 && !c.identified && cJSON_IsObject(body)) {
         const cJSON *token = cJSON_GetObjectItemCaseSensitive(body, "token");
-        const cJSON *sn = cJSON_GetObjectItemCaseSensitive(body, "sn");
-        if (!cJSON_IsString(token) || !EqualToken(config.token, token->valuestring))
+        const cJSON *resume_field = cJSON_GetObjectItemCaseSensitive(body, "resume_after");
+        const cJSON *after_field = cJSON_GetObjectItemCaseSensitive(body, "after_sequence");
+        const cJSON *sn_field = cJSON_GetObjectItemCaseSensitive(body, "sn");
+        const cJSON *session_field = cJSON_GetObjectItemCaseSensitive(body, "session_id");
+        if (!cJSON_IsString(token) || !EqualToken(config.token, token->valuestring)) {
             Close(c, 4004);
-        else if (sn && (!cJSON_IsNumber(sn) || !isfinite(sn->valuedouble) || sn->valuedouble < 0 ||
-                        sn->valuedouble > 9007199254740991.0 || floor(sn->valuedouble) != sn->valuedouble)) {
-            Close(c, 4000);
         } else {
-            // A cursor this process cannot honour (it belongs to an earlier process, or has
-            // fallen out of the replay window) is not an error: the reference server never
-            // refuses IDENTIFY either, and clients such as adapter-satori keep the last `sn`
-            // across restarts, so rejecting would leave them reconnecting forever. Answer READY
-            // and continue live; `satori_wx.session_id` in it tells a client whether the
-            // server restarted.
-            const bool resume = sn && CanResume(hub, static_cast<uint64_t>(sn->valuedouble));
-            c.identified = true;
-            c.deadline = Now() + kHeartbeatMs;
-            c.replay_until = Latest(hub);
-            c.cursor = resume ? static_cast<uint64_t>(sn->valuedouble) : Latest(hub);
-            cJSON *body = ReadyBody(hub);
-            char *ready = body ? Envelope(4, body) : nullptr;
-            cJSON_Delete(body);
-            if (ready) {
-                Frame(c, 1, ready, strlen(ready));
-                free(ready);
-            } else
-                Close(c, 1011);
+            auto valid_cursor = [](const cJSON *value) {
+                return !value ||
+                       (cJSON_IsNumber(value) && isfinite(value->valuedouble) && value->valuedouble >= 0 &&
+                        value->valuedouble <= 9007199254740991.0 && floor(value->valuedouble) == value->valuedouble);
+            };
+            if (!valid_cursor(resume_field) || !valid_cursor(after_field) || !valid_cursor(sn_field)) {
+                Close(c, 4000);
+            } else if (session_field && !cJSON_IsString(session_field)) {
+                Close(c, 4000);
+            } else {
+                const cJSON *cursor_field = resume_field ? resume_field : after_field ? after_field : sn_field;
+                const bool has_resume = cursor_field != nullptr;
+                const uint64_t cursor = has_resume ? static_cast<uint64_t>(cursor_field->valuedouble) : 0;
+                bool session_match = true;
+                if (session_field && strcmp(session_field->valuestring, SessionId(hub))) session_match = false;
+                bool accepted = has_resume && session_match && CanResume(hub, cursor);
+                if (has_resume && cursor > Latest(hub)) accepted = false;
+                c.identified = true;
+                c.deadline = Now() + kHeartbeatTimeoutMs;
+                c.next_ping = Now() + kHeartbeatMs;
+                c.replay_until = Latest(hub);
+                c.cursor = accepted ? cursor : Latest(hub);
+                cJSON *cap = BuildCapabilityObject(hub);
+                cJSON *ready_body = ReadyBody(hub, cap, has_resume, accepted, cursor);
+                cJSON_Delete(cap);
+                char *ready = ready_body ? Envelope(4, ready_body) : nullptr;
+                cJSON_Delete(ready_body);
+                if (ready) {
+                    Frame(c, 1, ready, strlen(ready));
+                    free(ready);
+                } else {
+                    Close(c, 1011);
+                }
+            }
         }
     } else if (op->valuedouble == 1 && c.identified) {
-        c.deadline = Now() + kHeartbeatMs;
-        Frame(c, 1, "{\"op\":2}", 8);
-    } else
+        c.deadline = Now() + kHeartbeatTimeoutMs;
+        g_last_pong_ms = WallMs();
+        static const char kPong[] = "{\"op\":2,\"body\":{}}";
+        Frame(c, 1, kPong, sizeof(kPong) - 1);
+    } else if (op->valuedouble == 2 && c.identified) {
+        c.deadline = Now() + kHeartbeatTimeoutMs;
+        g_ws_pongs++;
+        g_last_pong_ms = WallMs();
+    } else {
         Close(c, 4000);
+    }
     cJSON_Delete(root);
 }
 void WebSocket(Client &c, const Config &config, Hub *hub) {
@@ -825,10 +1057,8 @@ void UploadPump(Client &c) {
     cJSON *result = cJSON_CreateObject();
     bool ok = result != nullptr;
     for (size_t i = 0; ok && i < UploadCount(job->stream); ++i) {
-        char url[512];
-        snprintf(url, sizeof(url), "internal:%s/%s/_tmp/%s", job->platform, job->user,
-                 UploadStoredName(job->stream, i));
-        ok = cJSON_AddStringToObject(result, UploadField(job->stream, i), url) != nullptr;
+        AddUploadResult(result, job->platform, job->user, UploadField(job->stream, i),
+                        UploadStoredName(job->stream, i));
     }
     char *text = ok ? cJSON_PrintUnformatted(result) : nullptr;
     Reply(c, text ? 200 : 500, text ? "OK" : "Internal Server Error", text ? text : "{}");
@@ -843,7 +1073,7 @@ struct Head {
         char *name, *value;
     };
     char text[kHeader + 1];
-    char *method, *path;
+    char *method, *path, *query;
     Field fields[32];
     int count;
     size_t length; // head bytes in the input buffer, blank line included
@@ -893,8 +1123,35 @@ void ReplyOwned(Client &c, cJSON *result) {
     cJSON_Delete(result);
 }
 // Bearer token check; answers 401 / 403 itself and returns false when it fails.
-bool Authorize(Client &c, const Config &config, const char *auth) {
+bool QueryToken(const char *query, char *out, size_t capacity) {
+    if (!query || !*query) return false;
+    for (const char *p = query; *p;) {
+        const char *end = strchr(p, '&');
+        if (!end) end = p + strlen(p);
+        const char *eq = static_cast<const char *>(memchr(p, '=', static_cast<size_t>(end - p)));
+        const size_t key_size = eq ? static_cast<size_t>(eq - p) : static_cast<size_t>(end - p);
+        if (key_size == 12 && !strncmp(p, "access_token", 12)) {
+            const char *value = eq ? eq + 1 : end;
+            const size_t n = static_cast<size_t>(end - value);
+            if (n == 0 || n >= capacity) return false;
+            memcpy(out, value, n);
+            out[n] = 0;
+            return true;
+        }
+        p = *end ? end + 1 : end;
+    }
+    return false;
+}
+bool Authorize(Client &c, const Config &config, const char *auth, const char *query = nullptr) {
     if (!*auth) {
+        char token[160] = {};
+        if (QueryToken(query, token, sizeof(token))) {
+            if (!EqualToken(config.token, token)) {
+                Reply(c, 403, "Forbidden", ERROR_PERMISSION_BODY("invalid_token", "invalid token"));
+                return false;
+            }
+            return true;
+        }
         Reply(c, 401, "Unauthorized", ERROR_PERMISSION_BODY("missing_token", "missing token"));
         return false;
     }
@@ -907,14 +1164,27 @@ bool Authorize(Client &c, const Config &config, const char *auth) {
 // The login named by Satori-Platform / Satori-User-ID; answers 400 / 403 itself when there is none.
 const cJSON *ResolveLogin(Client &c, Hub *hub, const Head &head) {
     const char *platform = head.Get("Satori-Platform"), *user = head.Get("Satori-User-ID");
-    if (!*platform || !*user) {
-        Reply(c, 400, "Bad Request",
-              ERROR_PERMISSION_BODY("missing_login_headers", "missing Satori-Platform or Satori-User-ID header"));
+    const cJSON *logins = cJSON_GetObjectItemCaseSensitive(Meta(hub), "logins");
+    if (!*platform && !*user) {
+        if (logins && cJSON_GetArraySize(logins) == 1) return cJSON_GetArrayItem(logins, 0);
+        Reply(c, 403, "Forbidden", ERROR_PERMISSION_BODY("login_not_found", "login selector required"));
         return nullptr;
     }
-    const cJSON *login = FindLogin(hub, platform, user);
-    if (!login) Reply(c, 403, "Forbidden", ERROR_PERMISSION_BODY("login_not_found", "login not found"));
-    return login;
+    const cJSON *match = nullptr;
+    for (const cJSON *p = logins ? logins->child : nullptr; p; p = p->next) {
+        const cJSON *pf = cJSON_GetObjectItemCaseSensitive(p, "platform");
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(p, "user"), "id");
+        if (!cJSON_IsString(id)) continue;
+        if (*platform && (!cJSON_IsString(pf) || strcmp(pf->valuestring, platform))) continue;
+        if (*user && strcmp(id->valuestring, user)) continue;
+        if (match) {
+            Reply(c, 403, "Forbidden", ERROR_PERMISSION_BODY("login_not_found", "ambiguous login selector"));
+            return nullptr;
+        }
+        match = p;
+    }
+    if (!match) Reply(c, 403, "Forbidden", ERROR_PERMISSION_BODY("login_not_found", "login not found"));
+    return match;
 }
 bool LoginOnline(const cJSON *login) { return cJSON_GetObjectItemCaseSensitive(login, "status")->valuedouble == 1; }
 bool LoginServes(const cJSON *login, const char *method) {
@@ -968,6 +1238,8 @@ bool ReadHead(Client &c, Head *head) {
     if (!*method || *path != '/' || strchr(path, '\t') || strcmp(version, "HTTP/1.1")) return Refuse(c);
     head->method = method;
     head->path = path;
+    head->query = strchr(path, '?');
+    if (head->query) *head->query++ = 0;
     for (char *p = line_end + 2; *p != '\r';) {
         line_end = strstr(p, "\r\n");
         if (!line_end || head->count == 32) return Refuse(c);
@@ -1010,7 +1282,7 @@ bool ParseLength(Client &c, const char *text, uint64_t *out) {
 // request is checked now, from the headers alone, so a refused upload costs no body at all (the
 // connection closes with the answer). Then the body is streamed to the temp store as it arrives.
 void StartUpload(Client &c, const Config &config, Hub *hub, const Head &head, uint64_t announced, bool wants_continue) {
-    if (!Authorize(c, config, head.Get("Authorization"))) return;
+    if (!Authorize(c, config, head.Get("Authorization"), head.query)) return;
     if (strcmp(head.method, "POST")) {
         Reply(c, 405, "Method Not Allowed", ERROR_UNSUPPORTED_BODY("method_not_allowed", "method not allowed"));
         return;
@@ -1035,7 +1307,11 @@ void StartUpload(Client &c, const Config &config, Hub *hub, const Head &head, ui
         Reply(c, 501, "Not Implemented", ERROR_TEMP_BODY("upload_unavailable", "upload temp store unavailable"));
         return;
     }
+    const cJSON *lp = cJSON_GetObjectItemCaseSensitive(login, "platform");
+    const cJSON *lu = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(login, "user"), "id");
     const char *platform = head.Get("Satori-Platform"), *user = head.Get("Satori-User-ID");
+    if (!*platform && cJSON_IsString(lp)) platform = lp->valuestring;
+    if (!*user && cJSON_IsString(lu)) user = lu->valuestring;
     if (!ValidLoginPart(platform, sizeof(UploadJob::platform)) || !ValidLoginPart(user, sizeof(UploadJob::user))) {
         Reply(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_upload", "invalid upload"));
         return;
@@ -1069,7 +1345,7 @@ bool AdmitLargeBody(Client &c, const Config &config, const Head &head, size_t bo
         TooLarge(c);
         return false;
     }
-    if (!Authorize(c, config, head.Get("Authorization"))) return false;
+    if (!Authorize(c, config, head.Get("Authorization"), head.query)) return false;
     const size_t need = head.length + body_size + 1;
     if (need > c.input_capacity) {
         char *grown = static_cast<char *>(realloc(c.input, need));
@@ -1136,47 +1412,295 @@ struct Exchange {
     const Head &head;
     const cJSON *body; // null for multipart methods
 };
-void ServeStatus(Exchange &x) {
-    cJSON *result = cJSON_CreateObject();
-    if (result) {
+static cJSON *BuildCapabilityObject(Hub *hub) {
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj) return nullptr;
+    if (g_status_provider) g_status_provider(obj, true);
+    // Remove legacy/platform aliases; capability snapshot is strictly contract-shaped.
+    static const char *const kAllowed[] = {"digest", "version",          "updated_at_ms",     "methods",
+                                           "events", "elements",         "actions",           "unsupported",
+                                           "limits", "platform_profile", "platform_extension"};
+    for (cJSON *child = obj->child, *next = nullptr; child; child = next) {
+        next = child->next;
+        bool keep = false;
+        for (const char *key : kAllowed)
+            if (child->string && !strcmp(child->string, key)) {
+                keep = true;
+                break;
+            }
+        if (!keep) {
+            cJSON_DetachItemViaPointer(obj, child);
+            cJSON_Delete(child);
+        }
+    }
+    if (!cJSON_GetObjectItemCaseSensitive(obj, "methods")) {
+        cJSON *methods = cJSON_CreateArray();
+        const cJSON *logins = cJSON_GetObjectItemCaseSensitive(Meta(hub), "logins");
+        const cJSON *features =
+            logins && logins->child ? cJSON_GetObjectItemCaseSensitive(logins->child, "features") : nullptr;
+        for (const cJSON *f = features ? features->child : nullptr; f; f = f->next)
+            if (cJSON_IsString(f) && strcmp(f->valuestring, "guild.plain"))
+                cJSON_AddItemToArray(methods, cJSON_CreateString(f->valuestring));
+        cJSON_AddItemToObject(obj, "methods", methods);
+    }
+    if (!cJSON_GetObjectItemCaseSensitive(obj, "events")) cJSON_AddItemToObject(obj, "events", cJSON_CreateArray());
+    if (!cJSON_GetObjectItemCaseSensitive(obj, "elements")) cJSON_AddItemToObject(obj, "elements", cJSON_CreateArray());
+    if (!cJSON_GetObjectItemCaseSensitive(obj, "actions")) cJSON_AddItemToObject(obj, "actions", cJSON_CreateArray());
+    if (!cJSON_GetObjectItemCaseSensitive(obj, "unsupported"))
+        cJSON_AddItemToObject(obj, "unsupported", cJSON_CreateArray());
+    if (!cJSON_GetObjectItemCaseSensitive(obj, "limits")) {
+        cJSON *limits = cJSON_CreateObject();
+        cJSON_AddNumberToObject(limits, "upload_bytes", static_cast<double>(1ull << 30));
+        cJSON_AddNumberToObject(limits, "media_max_bytes", static_cast<double>(1ull << 30));
+        cJSON_AddNumberToObject(limits, "inline_media_bytes", static_cast<double>(12u << 20));
+        cJSON_AddNumberToObject(limits, "inline_image_bytes", static_cast<double>(8u << 20));
+        cJSON_AddNumberToObject(limits, "message_elements", 8);
+        cJSON_AddNumberToObject(limits, "messages_per_request", 16);
+        cJSON_AddNumberToObject(limits, "images_per_message", 4);
+        cJSON_AddNumberToObject(limits, "send_timeout_ms", 12000);
+        cJSON_AddNumberToObject(limits, "media_ttl_ms", 300000);
+        cJSON_AddNumberToObject(limits, "media_received_ttl_ms", 604800000);
+        cJSON_AddBoolToObject(limits, "media_streaming", true);
+        cJSON_AddBoolToObject(limits, "media_range", true);
+        cJSON_AddNumberToObject(limits, "replay_events", 4096);
+        cJSON_AddNumberToObject(limits, "heartbeat_ms", kHeartbeatMs);
+        cJSON_AddItemToObject(obj, "limits", limits);
+    }
+    if (!cJSON_GetObjectItemCaseSensitive(obj, "platform_profile")) {
+        cJSON *profile = cJSON_CreateObject();
+        cJSON_AddStringToObject(profile, "platform", "wechat");
+        cJSON_AddStringToObject(profile, "adapter", "satori-wx");
+        cJSON_AddItemToObject(obj, "platform_profile", profile);
+    }
+    cJSON *extension = cJSON_GetObjectItemCaseSensitive(obj, "platform_extension");
+    if (!cJSON_IsObject(extension)) {
+        cJSON_Delete(extension ? extension : nullptr);
+        if (extension) cJSON_DetachItemViaPointer(obj, extension);
+        extension = cJSON_AddObjectToObject(obj, "platform_extension");
+    }
+    if (extension) {
+        auto set_bool = [&](const char *name, bool value) {
+            cJSON_DeleteItemFromObjectCaseSensitive(extension, name);
+            cJSON_AddBoolToObject(extension, name, value);
+        };
+        cJSON_DeleteItemFromObjectCaseSensitive(extension, "webhooks");
+        cJSON_AddNumberToObject(extension, "webhooks", static_cast<double>(WebHookCount(g_hooks)));
+        set_bool("webhook", true);
+        set_bool("proxy", true);
+        set_bool("upload", TempStoreAvailable());
+        set_bool("wechat_backend", g_backend != nullptr);
+    }
+    if (!cJSON_GetObjectItemCaseSensitive(obj, "version")) cJSON_AddNumberToObject(obj, "version", 1);
+    if (!cJSON_GetObjectItemCaseSensitive(obj, "updated_at_ms")) {
+        static const double fallback_updated = static_cast<double>(WallMs());
+        cJSON_AddNumberToObject(obj, "updated_at_ms", fallback_updated);
+    }
+    char digest[65] = {};
+    CapabilityDigest(obj, digest);
+    cJSON_DeleteItemFromObjectCaseSensitive(obj, "digest");
+    cJSON_AddStringToObject(obj, "digest", digest);
+    return obj;
+}
+
+static void AddCapabilitySummary(cJSON *target, Hub *hub) {
+    cJSON *cap = BuildCapabilityObject(hub);
+    if (!cap) return;
+    cJSON *summary = cJSON_CreateObject();
+    if (!summary) {
+        cJSON_Delete(cap);
+        return;
+    }
+    const cJSON *digest = cJSON_GetObjectItemCaseSensitive(cap, "digest");
+    const cJSON *version = cJSON_GetObjectItemCaseSensitive(cap, "version");
+    const cJSON *updated = cJSON_GetObjectItemCaseSensitive(cap, "updated_at_ms");
+    if (cJSON_IsString(digest)) cJSON_AddStringToObject(summary, "digest", digest->valuestring);
+    if (cJSON_IsNumber(version)) cJSON_AddNumberToObject(summary, "version", version->valuedouble);
+    if (cJSON_IsNumber(updated)) cJSON_AddNumberToObject(summary, "updated_at_ms", updated->valuedouble);
+    cJSON_AddItemToObject(target, "capabilities", summary);
+    cJSON_Delete(cap);
+}
+
+static void FillCommonStatus(cJSON *result, Hub *hub, bool health, const Backend *backend) {
+    char self_id[160] = {};
+    char self_name[160] = {};
+    const bool has_online = PrimaryLogin(self_id, sizeof(self_id), self_name, sizeof(self_name));
+    bool enabled = ModuleEnabled();
+    bool ready = ServerReady();
+    bool listening = ready;
+    cJSON_AddStringToObject(result, "contract", "satori-link/v1");
+    cJSON_AddStringToObject(result, "adapter", "satori-wx");
+    cJSON_AddStringToObject(result, "platform", "wechat");
+    cJSON_AddStringToObject(result, "version", SATORI_WX_VERSION);
+    cJSON_AddBoolToObject(result, "enabled", enabled);
+    cJSON_AddBoolToObject(result, "ready", ready);
+    cJSON_AddBoolToObject(result, "online", has_online);
+    cJSON_AddBoolToObject(result, "listening", listening);
+    cJSON_AddStringToObject(result, "auth_mode", g_has_token ? "bearer" : "disabled");
+    cJSON_AddStringToObject(result, "self_id", self_id);
+    cJSON_AddNumberToObject(result, "uptime_ms",
+                            static_cast<double>(WallMs() > g_started_epoch_ms ? WallMs() - g_started_epoch_ms : 0));
+    if (health) {
+        cJSON_AddBoolToObject(result, "ok", ready && has_online);
+        cJSON *tmp = cJSON_CreateObject();
+        if (tmp) {
+            if (g_status_provider) g_status_provider(tmp, false);
+            cJSON *send = cJSON_GetObjectItemCaseSensitive(tmp, "send");
+            cJSON *copy = send ? cJSON_Duplicate(send, true) : nullptr;
+            if (copy) cJSON_AddItemToObject(result, "send", copy);
+            cJSON_Delete(tmp);
+        }
+        cJSON *send = cJSON_GetObjectItemCaseSensitive(result, "send");
+        if (!send) send = cJSON_AddObjectToObject(result, "send");
+        if (send) {
+            if (!cJSON_GetObjectItemCaseSensitive(send, "sent")) cJSON_AddNumberToObject(send, "sent", 0);
+            if (!cJSON_GetObjectItemCaseSensitive(send, "failed")) cJSON_AddNumberToObject(send, "failed", 0);
+            if (!cJSON_GetObjectItemCaseSensitive(send, "rejected")) cJSON_AddNumberToObject(send, "rejected", 0);
+            if (!cJSON_GetObjectItemCaseSensitive(send, "unknown")) cJSON_AddNumberToObject(send, "unknown", 0);
+            if (!cJSON_GetObjectItemCaseSensitive(send, "outcome_unknown"))
+                cJSON_AddNumberToObject(send, "outcome_unknown", 0);
+        }
+    } else {
+        // Legacy top-level fields kept for the module admin page.
         cJSON_AddStringToObject(result, "version", SATORI_WX_VERSION);
         cJSON_AddBoolToObject(result, "native", true);
         cJSON_AddNumberToObject(result, "pid", static_cast<double>(getpid()));
-        cJSON_AddStringToObject(result, "backend", x.backend ? "attached" : "unavailable");
+        cJSON_AddStringToObject(result, "backend", backend ? "attached" : "unavailable");
         cJSON_AddBoolToObject(result, "event_replay", true);
         cJSON_AddNumberToObject(result, "replay_capacity", static_cast<double>(kHistory));
         cJSON_AddNumberToObject(result, "standard_methods", static_cast<double>(kMethodCount));
-        cJSON_AddNumberToObject(result, "sequence", static_cast<double>(Latest(x.hub)));
-        if (g_status_provider) g_status_provider(result, false);
+        cJSON_AddNumberToObject(result, "sequence", static_cast<double>(Latest(hub)));
     }
+    cJSON *session = cJSON_CreateObject();
+    if (session) {
+        cJSON_AddStringToObject(session, "id", SessionId(hub));
+        cJSON_AddNumberToObject(session, "epoch", static_cast<double>(SessionEpoch(hub)));
+        cJSON_AddNumberToObject(session, "sequence", static_cast<double>(Latest(hub)));
+        cJSON_AddItemToObject(result, "session", session);
+    }
+    AddCapabilitySummary(result, hub);
+    if (!health) {
+        if (g_status_provider) g_status_provider(result, false);
+        cJSON *send = cJSON_GetObjectItemCaseSensitive(result, "send");
+        if (!send) {
+            send = cJSON_CreateObject();
+            cJSON_AddItemToObject(result, "send", send);
+        }
+        if (send) {
+            if (!cJSON_GetObjectItemCaseSensitive(send, "sent")) cJSON_AddNumberToObject(send, "sent", 0);
+            if (!cJSON_GetObjectItemCaseSensitive(send, "failed")) cJSON_AddNumberToObject(send, "failed", 0);
+            if (!cJSON_GetObjectItemCaseSensitive(send, "rejected")) cJSON_AddNumberToObject(send, "rejected", 0);
+            if (!cJSON_GetObjectItemCaseSensitive(send, "unknown")) cJSON_AddNumberToObject(send, "unknown", 0);
+            if (!cJSON_GetObjectItemCaseSensitive(send, "outcome_unknown"))
+                cJSON_AddNumberToObject(send, "outcome_unknown", 0);
+            if (!cJSON_GetObjectItemCaseSensitive(send, "accepted"))
+                cJSON_AddNumberToObject(send, "accepted",
+                                        cJSON_GetObjectItemCaseSensitive(send, "sent")
+                                            ? cJSON_GetObjectItemCaseSensitive(send, "sent")->valuedouble
+                                            : 0);
+        }
+        cJSON *events = cJSON_GetObjectItemCaseSensitive(result, "events");
+        if (!events) {
+            events = cJSON_CreateObject();
+            cJSON_AddItemToObject(result, "events", events);
+        }
+        if (events) {
+            cJSON_AddNumberToObject(events, "sequence", static_cast<double>(Latest(hub)));
+            cJSON_AddNumberToObject(events, "emitted",
+                                    cJSON_GetObjectItemCaseSensitive(events, "emitted")
+                                        ? cJSON_GetObjectItemCaseSensitive(events, "emitted")->valuedouble
+                                        : 0);
+            cJSON_AddNumberToObject(events, "clients", static_cast<double>(g_client_count));
+            cJSON_AddNumberToObject(events, "replay", static_cast<double>(HistorySize(hub)));
+            if (!cJSON_GetObjectItemCaseSensitive(events, "dropped")) cJSON_AddNumberToObject(events, "dropped", 0);
+            cJSON_AddNumberToObject(events, "heartbeat_ms", static_cast<double>(kHeartbeatMs));
+        }
+        cJSON *heartbeat = cJSON_CreateObject();
+        if (heartbeat) {
+            cJSON_AddNumberToObject(heartbeat, "interval_ms", static_cast<double>(kHeartbeatMs));
+            cJSON_AddNumberToObject(heartbeat, "pings", static_cast<double>(g_ws_pings));
+            cJSON_AddNumberToObject(heartbeat, "pongs", static_cast<double>(g_ws_pongs));
+            cJSON_AddNumberToObject(heartbeat, "reaped", static_cast<double>(g_ws_reaped));
+            cJSON_AddNumberToObject(heartbeat, "last_pong_ms", static_cast<double>(g_last_pong_ms));
+            cJSON_AddItemToObject(result, "heartbeat", heartbeat);
+        }
+        TempStoreStats ts{};
+        TempStoreStatsGet(&ts);
+        cJSON *media = cJSON_CreateObject();
+        if (media) {
+            cJSON_AddNumberToObject(media, "uploaded", static_cast<double>(ts.uploaded));
+            cJSON_AddNumberToObject(media, "served", static_cast<double>(ts.served));
+            cJSON_AddNumberToObject(media, "bytes_served", static_cast<double>(ts.bytes_served));
+            cJSON_AddNumberToObject(media, "evicted", static_cast<double>(ts.evicted));
+            cJSON_AddNumberToObject(media, "rejected", static_cast<double>(ts.rejected));
+            cJSON_AddNumberToObject(media, "expired", static_cast<double>(ts.expired));
+            cJSON_AddNumberToObject(media, "live_files", static_cast<double>(ts.live_files));
+            cJSON_AddNumberToObject(media, "live_bytes", static_cast<double>(ts.live_bytes));
+            cJSON_AddNumberToObject(media, "ttl_ms", 300000);
+            cJSON_AddNumberToObject(media, "max_bytes", static_cast<double>(1ull << 30));
+            cJSON_AddBoolToObject(media, "streaming", true);
+            cJSON_AddBoolToObject(media, "range", true);
+            cJSON_AddItemToObject(result, "media", media);
+        }
+        cJSON *queue = cJSON_CreateObject();
+        if (queue) {
+            pthread_mutex_lock(&g_rpc_mu);
+            const int depth = g_rpc_count;
+            pthread_mutex_unlock(&g_rpc_mu);
+            cJSON_AddNumberToObject(queue, "depth", static_cast<double>(depth));
+            cJSON_AddNumberToObject(queue, "max_depth", static_cast<double>(kRpcJobs));
+            cJSON_AddNumberToObject(queue, "timeout_ms", static_cast<double>(kDeferredMs));
+            cJSON_AddItemToObject(result, "queue", queue);
+        }
+        cJSON *circuit = cJSON_CreateObject();
+        if (circuit) {
+            cJSON_AddStringToObject(circuit, "state", "disabled");
+            cJSON_AddNumberToObject(circuit, "consecutive_failures", 0);
+            cJSON_AddNumberToObject(circuit, "opened", 0);
+            cJSON_AddItemToObject(result, "circuit", circuit);
+        }
+    }
+    cJSON *extension = cJSON_CreateObject();
+    if (extension) {
+        cJSON_AddNumberToObject(extension, "pid", static_cast<double>(getpid()));
+        cJSON_AddBoolToObject(extension, "native", true);
+        cJSON_AddStringToObject(extension, "backend", backend ? "attached" : "unavailable");
+        cJSON_AddBoolToObject(extension, "event_replay", true);
+        cJSON_AddNumberToObject(extension, "replay_capacity", static_cast<double>(kHistory));
+        cJSON_AddNumberToObject(extension, "standard_methods", static_cast<double>(kMethodCount));
+        cJSON_AddItemToObject(result, "platform_extension", extension);
+    }
+}
+
+void ServeStatus(Exchange &x) {
+    cJSON *result = cJSON_CreateObject();
+    if (result) FillCommonStatus(result, x.hub, false, x.backend);
     ReplyOwned(x.c, result);
 }
 void ServeCapabilities(Exchange &x) {
-    cJSON *result = cJSON_CreateObject();
-    if (result) {
-        // standard_methods is what the login serves: login.features without the `guild.plain`
-        // flag, the same list satori-qq reports. adapter / version / platform / unsupported /
-        // event_types / message_elements / limits come from the adapter (g_status_provider),
-        // in the vocabulary satori-qq answers with, so a client negotiates without knowing which.
-        cJSON *methods = cJSON_CreateArray();
-        if (methods && cJSON_AddItemToObject(result, "standard_methods", methods)) {
-            const cJSON *logins = cJSON_GetObjectItemCaseSensitive(Meta(x.hub), "logins");
-            const cJSON *features =
-                logins && logins->child ? cJSON_GetObjectItemCaseSensitive(logins->child, "features") : nullptr;
-            for (const cJSON *f = features ? features->child : nullptr; f; f = f->next)
-                if (cJSON_IsString(f) && strcmp(f->valuestring, "guild.plain"))
-                    cJSON_AddItemToArray(methods, cJSON_CreateString(f->valuestring));
-        } else {
-            cJSON_Delete(methods);
-        }
-        cJSON_AddBoolToObject(result, "wechat_backend", x.backend != nullptr);
-        cJSON_AddBoolToObject(result, "webhook", true);
-        cJSON_AddNumberToObject(result, "webhooks", static_cast<double>(WebHookCount(x.hooks)));
-        cJSON_AddBoolToObject(result, "proxy", true);
-        cJSON_AddBoolToObject(result, "upload", TempStoreAvailable());
-        if (g_status_provider) g_status_provider(result, true);
-    }
+    cJSON *result = BuildCapabilityObject(x.hub);
     ReplyOwned(x.c, result);
+}
+static void ServeHealth(Client &c, Hub *hub, bool head) {
+    cJSON *result = cJSON_CreateObject();
+    if (!result) {
+        Reply(c, 500, "Internal Server Error", ERROR_BODY("internal_error", "internal error"));
+        return;
+    }
+    FillCommonStatus(result, hub, true, nullptr);
+    const cJSON *ok = cJSON_GetObjectItemCaseSensitive(result, "ok");
+    const bool healthy = ok && cJSON_IsTrue(ok);
+    char *text = cJSON_PrintUnformatted(result);
+    cJSON_Delete(result);
+    if (!text) {
+        Reply(c, 500, "Internal Server Error", ERROR_BODY("internal_error", "internal error"));
+        return;
+    }
+    if (head) {
+        Reply(c, healthy ? 200 : 503, healthy ? "OK" : "Service Unavailable", "");
+    } else {
+        Reply(c, healthy ? 200 : 503, healthy ? "OK" : "Service Unavailable", text);
+    }
+    free(text);
 }
 // WeChat's "拍一戳". Not a Satori method: an internal extra on the same account rules as the rpc
 // methods (token + login headers), handled by the module's provider.
@@ -1221,6 +1745,88 @@ void ServePat(Exchange &x) {
     free(text);
     cJSON_Delete(failure);
 }
+void ServeMediaInfo(Exchange &x, const cJSON *login) {
+    const cJSON *uri_value = cJSON_GetObjectItemCaseSensitive(x.body, "uri");
+    if (!cJSON_IsString(uri_value) || !*uri_value->valuestring) {
+        Bad(x.c);
+        return;
+    }
+    const char *uri = uri_value->valuestring;
+    if (strncmp(uri, "internal:", 9)) {
+        Reply(x.c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_target", "uri must be internal:"));
+        return;
+    }
+    const char *platform = uri + 9, *slash = strchr(platform, '/');
+    if (!slash || slash == platform) {
+        Reply(x.c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_internal_url", "invalid internal url"));
+        return;
+    }
+    const char *user = slash + 1, *slash2 = strchr(user, '/');
+    if (!slash2 || slash2 == user || !slash2[1]) {
+        Reply(x.c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_internal_url", "invalid internal url"));
+        return;
+    }
+    char platform_buf[64], user_buf[160];
+    const size_t platform_size = slash - platform, user_size = slash2 - user;
+    if (platform_size >= sizeof(platform_buf) || user_size >= sizeof(user_buf)) {
+        Reply(x.c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_internal_url", "invalid internal url"));
+        return;
+    }
+    memcpy(platform_buf, platform, platform_size);
+    platform_buf[platform_size] = 0;
+    memcpy(user_buf, user, user_size);
+    user_buf[user_size] = 0;
+    const cJSON *lp = cJSON_GetObjectItemCaseSensitive(login, "platform");
+    const cJSON *lu = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(login, "user"), "id");
+    if (!cJSON_IsString(lp) || !cJSON_IsString(lu) || strcmp(lp->valuestring, platform_buf) ||
+        strcmp(lu->valuestring, user_buf)) {
+        Reply(x.c, 403, "Forbidden", ERROR_PERMISSION_BODY("login_not_found", "media belongs to another login"));
+        return;
+    }
+    const char *path = slash2 + 1;
+    cJSON *media = nullptr;
+    if (!strncmp(path, "_tmp/", 5)) {
+        media = MediaRefForTemp(platform_buf, user_buf, path + 5, uri);
+    } else {
+        MediaFile file{};
+        if (g_media_resolver && g_media_resolver(user_buf, path, &file)) {
+            struct stat info{};
+            const int fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (fd >= 0 && fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
+                const char *sha = CachedFileSha(file.path, info);
+                const char *base = strrchr(file.path, '/');
+                char owner[256];
+                snprintf(owner, sizeof(owner), "%s:%s", platform_buf, user_buf);
+                media = cJSON_CreateObject();
+                if (media) {
+                    const uint64_t ttl = 604800000ull;
+                    cJSON_AddStringToObject(media, "uri", uri);
+                    cJSON_AddStringToObject(media, "owner_login", owner);
+                    cJSON_AddStringToObject(media, "mime",
+                                            file.content_type[0] ? file.content_type : "application/octet-stream");
+                    cJSON_AddStringToObject(media, "filename", base ? base + 1 : path);
+                    cJSON_AddNumberToObject(media, "size_bytes", static_cast<double>(info.st_size));
+                    if (sha && *sha) cJSON_AddStringToObject(media, "sha256", sha);
+                    cJSON_AddNumberToObject(media, "max_bytes", static_cast<double>(1ull << 30));
+                    cJSON_AddBoolToObject(media, "streaming", true);
+                    cJSON_AddBoolToObject(media, "range", true);
+                    cJSON_AddNumberToObject(media, "ttl_ms", static_cast<double>(ttl));
+                    cJSON_AddNumberToObject(media, "expires_at_ms", static_cast<double>(WallMs() + ttl));
+                }
+            }
+            if (fd >= 0) close(fd);
+        }
+    }
+    if (!media) {
+        const bool expired = !strncmp(path, "_tmp/", 5) && TempStoreRecentlyExpired(path + 5);
+        Reply(x.c, 404, "Not Found",
+              expired ? ERROR_INVALID_TARGET_BODY("media_expired", "media expired")
+                      : ERROR_INVALID_TARGET_BODY("media_not_found", "media not found"));
+        return;
+    }
+    ReplyOwned(x.c, media);
+}
+
 void ServeWebHook(Exchange &x, bool create) {
     const cJSON *url = cJSON_GetObjectItemCaseSensitive(x.body, "url");
     const cJSON *token = cJSON_GetObjectItemCaseSensitive(x.body, "token");
@@ -1250,13 +1856,23 @@ void ServeMethod(Exchange &x, const Method &rpc, const Multipart *uploads, const
         Reply(x.c, 404, "Not Found", ERROR_UNSUPPORTED_BODY("unsupported_method", "unsupported method"));
         return;
     }
+    const cJSON *login_platform = cJSON_GetObjectItemCaseSensitive(login, "platform");
+    const cJSON *login_user = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(login, "user"), "id");
     const char *platform = x.head.Get("Satori-Platform"), *user = x.head.Get("Satori-User-ID");
+    if (!*platform && cJSON_IsString(login_platform)) platform = login_platform->valuestring;
+    if (!*user && cJSON_IsString(login_user)) user = login_user->valuestring;
     if (rpc.upload) {
         Upload(x.c, platform, user, uploads);
         return;
     }
     if (!ValidateParams(rpc, x.body)) {
         Bad(x.c);
+        return;
+    }
+    if (!strcmp(rpc.name, "internal/media.info")) {
+        const cJSON *login = ResolveLogin(x.c, x.hub, x.head);
+        if (!login) return;
+        ServeMediaInfo(x, login);
         return;
     }
     if (!x.backend || !x.backend->call) {
@@ -1267,9 +1883,14 @@ void ServeMethod(Exchange &x, const Method &rpc, const Multipart *uploads, const
     // message.create is the one method that can wait seconds inside WeChat (picture/video row
     // confirmation, upload settlement). Keep it off the poll loop. Ownership of the parsed body
     // moves into the job; Rpc() then skips its cJSON_Delete.
+    const char *contract_header = x.head.Get("X-Satori-Contract");
+    const char *accept = x.head.Get("Accept");
+    const bool contract_mode = *contract_header || (accept && strstr(accept, "application/vnd.satori-link+json"));
+    const char *idem_header = x.head.Get("Idempotency-Key");
     if (!strcmp(rpc.name, "message.create")) {
         uint64_t id = 0;
-        if (!RpcSubmit(x.c, x.backend, &rpc, const_cast<cJSON *>(x.body), platform, user, &id)) {
+        if (!RpcSubmit(x.c, x.backend, &rpc, const_cast<cJSON *>(x.body), platform, user, contract_mode, idem_header,
+                       SessionId(x.hub), SessionEpoch(x.hub), Latest(x.hub), &id)) {
             Reply(x.c, 503, "Service Unavailable", ERROR_TEMP_BODY("outbound_queue_full", "outbound queue full"));
             return;
         }
@@ -1278,7 +1899,20 @@ void ServeMethod(Exchange &x, const Method &rpc, const Multipart *uploads, const
         *deferred = true;
         return;
     }
-    const Request request{&rpc, platform, user, x.body, type, data, size, nullptr};
+    Request request{};
+    request.method = &rpc;
+    request.platform = platform;
+    request.user = user;
+    request.params = x.body;
+    request.content_type = type;
+    request.raw = data;
+    request.size = size;
+    request.uploads = nullptr;
+    request.contract_mode = contract_mode;
+    request.idempotency_key = *idem_header ? idem_header : nullptr;
+    request.session_id = SessionId(x.hub);
+    request.session_epoch = SessionEpoch(x.hub);
+    request.sequence = Latest(x.hub);
     Response response = x.backend->call(x.backend->context, request);
     const int code = response.status >= 200 && response.status <= 599 ? response.status : 500;
     char *text = response.body ? cJSON_PrintUnformatted(response.body) : nullptr;
@@ -1386,7 +2020,20 @@ void Http(Client &c, const Config &config, Hub *hub, const Backend *backend, Web
     }
     uint64_t announced = 0;
     if (!ParseLength(c, head.Get("Content-Length"), &announced)) return;
-    const bool streamed_upload = announced > kMessage && !strcmp(head.path, "/v1/upload.create");
+    if (!strcmp(head.path, "/healthz")) {
+        if (announced) {
+            Bad(c);
+            return;
+        }
+        if (strcmp(head.method, "GET") && strcmp(head.method, "HEAD")) {
+            Reply(c, 405, "Method Not Allowed", ERROR_UNSUPPORTED_BODY("method_not_allowed", "method not allowed"),
+                  "GET, HEAD");
+            return;
+        }
+        ServeHealth(c, hub, !strcmp(head.method, "HEAD"));
+        return;
+    }
+    const bool streamed_upload = announced > 0 && !strcmp(head.path, "/v1/upload.create");
     if (!streamed_upload && announced > kUploadMax) {
         TooLarge(c);
         return;
@@ -1406,7 +2053,7 @@ void Http(Client &c, const Config &config, Hub *hub, const Backend *backend, Web
         Events(c, head, body_size);
     } else if (!strncmp(head.path, "/v1/proxy/", 10)) {
         ProxyRoute(c, hub, head, body_size);
-    } else if (Authorize(c, config, head.Get("Authorization"))) {
+    } else if (Authorize(c, config, head.Get("Authorization"), head.query)) {
         Rpc(c, hub, backend, hooks, head, body_size);
     }
 }
@@ -1507,8 +2154,12 @@ int Listen(const Config &config) {
     return fd;
 }
 void Run(int listener, const Config &config, EventBus *bus, const Backend *backend) {
+    g_has_token = config.token[0] != 0;
+    g_started_epoch_ms = WallMs();
     Hub *hub = CreateHub();
     WebHooks *hooks = hub ? CreateWebHooks() : nullptr;
+    g_hooks = hooks;
+    g_backend = backend;
     auto *clients = hooks ? static_cast<Client *>(calloc(kClients, sizeof(Client))) : nullptr;
     int stop_pipe[2];
     pthread_mutex_lock(&g_stop_mu);
@@ -1573,11 +2224,19 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
         int timeout = -1;
         for (int i = 0; i < kClients; ++i) {
             Client &c = clients[i];
+            if (c.fd >= 0 && c.identified && !c.closing && Now() >= c.next_ping) {
+                static const char kPing[] = "{\"op\":1,\"body\":{\"interval_ms\":20000}}";
+                Frame(c, 1, kPing, sizeof(kPing) - 1);
+                c.next_ping = Now() + kHeartbeatMs;
+                g_ws_pings++;
+            }
             if (c.fd >= 0 && Now() >= c.deadline) {
-                if (c.ws && !c.closing)
-                    Close(c, c.identified ? 4000 : 4004);
-                else
+                if (c.ws && !c.closing) {
+                    if (c.identified) g_ws_reaped++;
+                    Close(c, c.identified ? 4008 : 4004);
+                } else {
                     Drop(c);
+                }
             }
             if (c.fd >= 0 && c.identified && !c.closing) {
                 if (!CanDeliver(hub, c.cursor, c.replay_until))
@@ -1716,6 +2375,8 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
     g_stop_read = g_stop_write = -1;
     pthread_mutex_unlock(&g_stop_mu);
     SetServerReady(false);
+    g_hooks = nullptr;
+    g_backend = nullptr;
     NotifyStateChanged();
 }
 } // namespace satori

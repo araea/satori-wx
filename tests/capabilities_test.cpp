@@ -81,6 +81,28 @@ void TestFeatures() {
         Check(!HasFeature(list, count, no[i]), "feature and unsupported sets are disjoint");
 }
 
+void TestCapabilitySnapshot() {
+    cJSON *cap = satori::WeChatCapability();
+    Check(cap != nullptr, "capability snapshot built");
+    if (!cap) return;
+    char digest[65] = {};
+    satori::CapabilityDigest(cap, digest);
+    const cJSON *stored = cJSON_GetObjectItemCaseSensitive(cap, "digest");
+    Check(cJSON_IsString(stored) && !strcmp(stored->valuestring, digest),
+          "capability digest matches canonical payload");
+    const cJSON *limits = cJSON_GetObjectItemCaseSensitive(cap, "limits");
+    Check(cJSON_IsObject(limits) && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(limits, "media_streaming")) &&
+              cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(limits, "media_range")) &&
+              cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(limits, "media_ttl_ms")),
+          "capability publishes unified media limits");
+    const cJSON *actions = cJSON_GetObjectItemCaseSensitive(cap, "actions");
+    bool media_info = false;
+    for (const cJSON *a = actions ? actions->child : nullptr; a; a = a->next)
+        if (cJSON_IsString(a) && !strcmp(a->valuestring, "media.info")) media_info = true;
+    Check(media_info, "capability lists media.info action");
+    cJSON_Delete(cap);
+}
+
 void TestConfig() {
     // TokenValid requires 32-128 characters, so every fixture uses a realistic token.
     const char *const token = "0123456789abcdef0123456789abcdef";
@@ -156,6 +178,7 @@ void TestSendStatus() {
 
 int main() {
     TestFeatures();
+    TestCapabilitySnapshot();
     TestConfig();
     // Runs before any other send attempt so the "no attempt yet" state is observable.
     TestSendStatus();

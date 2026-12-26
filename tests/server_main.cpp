@@ -88,33 +88,33 @@ satori::Response Call(void *, const satori::Request &r) {
 // adds, so host-side protocol tests can validate negotiation without loading WeChat.
 void FixtureStatus(cJSON *object, bool capabilities) {
     if (!capabilities) return;
-    cJSON_AddStringToObject(object, "contract", "satori-link/v1");
-    cJSON_AddStringToObject(object, "adapter", "test-fixture");
-    cJSON_AddStringToObject(object, "version", SATORI_WX_VERSION);
-    cJSON_AddStringToObject(object, "platform", "wechat");
-    const cJSON *standard = cJSON_GetObjectItemCaseSensitive(object, "standard_methods");
     cJSON *methods = cJSON_CreateArray();
-    for (const cJSON *m = standard ? standard->child : nullptr; m; m = m->next)
-        if (cJSON_IsString(m)) cJSON_AddItemToArray(methods, cJSON_CreateString(m->valuestring));
-    cJSON_AddItemToObject(object, "methods", methods);
+    for (size_t i = 0; i < satori::kMethodCount; ++i)
+        cJSON_AddItemToArray(methods, cJSON_CreateString(satori::kMethods[i].name));
     static const char *const events[] = {"message-created", "message-deleted", "login-updated"};
     static const char *const elements[] = {"text", "at", "img", "video", "audio", "file", "quote"};
-    static const char *const actions[] = {"capabilities", "status"};
+    static const char *const actions[] = {"capabilities", "status", "media.info"};
     static const char *const unsupported[] = {"message.update", "reaction.clear"};
+    cJSON_AddItemToObject(object, "methods", methods);
     cJSON_AddItemToObject(object, "events", cJSON_CreateStringArray(events, 3));
-    cJSON_AddItemToObject(object, "event_types", cJSON_CreateStringArray(events, 3));
     cJSON_AddItemToObject(object, "elements", cJSON_CreateStringArray(elements, 7));
-    cJSON_AddItemToObject(object, "message_elements", cJSON_CreateStringArray(elements, 7));
-    cJSON_AddItemToObject(object, "actions", cJSON_CreateStringArray(actions, 2));
+    cJSON_AddItemToObject(object, "actions", cJSON_CreateStringArray(actions, 3));
     cJSON_AddItemToObject(object, "unsupported", cJSON_CreateStringArray(unsupported, 2));
     cJSON *limits = cJSON_CreateObject();
     cJSON_AddNumberToObject(limits, "upload_bytes", static_cast<double>(1ull << 30));
+    cJSON_AddNumberToObject(limits, "media_max_bytes", static_cast<double>(1ull << 30));
     cJSON_AddNumberToObject(limits, "inline_media_bytes", static_cast<double>(12u << 20));
     cJSON_AddNumberToObject(limits, "inline_image_bytes", static_cast<double>(8u << 20));
     cJSON_AddNumberToObject(limits, "message_elements", 8);
     cJSON_AddNumberToObject(limits, "messages_per_request", 16);
     cJSON_AddNumberToObject(limits, "images_per_message", 4);
     cJSON_AddNumberToObject(limits, "send_timeout_ms", 12000);
+    cJSON_AddNumberToObject(limits, "media_ttl_ms", 300000);
+    cJSON_AddNumberToObject(limits, "media_received_ttl_ms", 604800000);
+    cJSON_AddBoolToObject(limits, "media_streaming", true);
+    cJSON_AddBoolToObject(limits, "media_range", true);
+    cJSON_AddNumberToObject(limits, "replay_events", 4096);
+    cJSON_AddNumberToObject(limits, "heartbeat_ms", 20000);
     cJSON_AddItemToObject(object, "limits", limits);
 }
 } // namespace

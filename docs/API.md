@@ -1,5 +1,17 @@
 # 接口与消息
 
+> v0.34.0 / satori-link/v1：
+
+## 统一契约与运维接口（v0.34.0）
+
+- **鉴权**：HTTP 支持 `Authorization: Bearer <token>` 与 `access_token` query；WebSocket `op=3` 或 `access_token` query；缺失 401、令牌错误 403、WS 4004；令牌常量时间比较。
+- **READY 与重连**：`READY` 在保留 Satori 顶层字段的同时携带 `contract:"satori-link/v1" / kind:"ready" / layer:"standard" / session{id,epoch} / sequence / timestamp_ms / payload{logins,capabilities,resume}`；session epoch 持久化，重连/重启单调递增；事件带 `event_id/sequence/session/session_epoch/timestamp_ms`，支持 `resume`/`sn` 窗口重放（跨 session/过期明确拒绝）。
+- **能力快照**：`POST /v1/internal/capabilities` 返回 `digest/version/updated_at_ms/methods/events/elements/actions/unsupported/limits/platform_profile/platform_extension`；limits 含媒体大小/streaming/range/TTL/replay/heartbeat；canonical digest 可在宿主侧重算校验。启动/重连缓存由宿主负责，插件按能力选动作。
+- **统一发送回执**：`message.create` 支持 `Idempotency-Key` 与 `X-Satori-Contract: 1`；返回 `SendReceipt`（`receipt_id/idempotency_key/status/receipt requested_count/sent_count/message_ids/retry_class/error`），`status` 为 `sent|accepted|partial|unknown|failed`，`retry_class` 为 `never|safe_immediate|safe_after_delay|unknown_outcome`；WX 的本地数据库轮询、确认窗口、文件确认统一映射到 `partial`/`unknown`/`failed`，幂等账本持久化 24h。
+- **统一媒体**：`upload.create` 流式落盘并计算 SHA-256，返回 `MediaRef`（`uri/owner_login/mime/filename/size/sha256/max_bytes/streaming/range/ttl_ms/expires_at_ms`）；`GET/HEAD /v1/proxy/...` 支持 `Range`/ETag/`X-Media-Owner`/`X-Media-Sha256`/`Expires`，越界 416 返回 JSON 错误，区分 `media_not_found` 与 `media_expired`；`POST /v1/internal/media.info` 查询元数据；临时上传 TTL 5 分钟，接收媒体 7 天并定期清理。禁止无条件下整段 base64 猜测。
+- **健康/状态**：`GET/HEAD /healthz` 与 `POST /v1/internal/status` 返回公共字段 `contract/ok/version/platform_adapter/capabilities/connections/send/events/heartbeat/media/queue/circuit/uptime_ms`，WX 内核细节放在 `platform_extension`。
+- **错误体**：`{contract,code,message,category,retry_class,retry_after_ms,diagnostic_ref,platform_error}`；`sent/accepted` 回执必须 `retry_class=never`，`unknown` 必须 `unknown_outcome`，`partial` 必带 error。
+
 ## 事件与鉴权
 
 HTTP 请求带 `Authorization: Bearer <token>`。账号类接口另带 `Satori-Platform: wechat` 与 `Satori-User-ID`。WebSocket 在 10 秒内发 `op=3` 与 `body.token` 鉴权，成功后收到 `READY`。事件有 `message-created`、`message-deleted`、`guild-member-added`、`guild-member-removed`、`guild-added`、`guild-removed`、`friend-added`、`friend-removed`、`friend-request`、`guild-request` 与 `login-*`。

@@ -117,10 +117,15 @@ struct Hub;
 Hub *CreateHub();
 void DestroyHub(Hub *hub);
 const cJSON *Meta(Hub *hub);
-// The READY body: the meta snapshot plus this process's session identity under `satori_wx`
-// (`session_id`, `sn`). A client that sees `session_id` change knows the server restarted and
-// that its `sn` cursor belongs to an earlier life. Caller frees.
-cJSON *ReadyBody(Hub *hub);
+// Persistent state directory for session epoch (files/.svc). Optional; tests may leave unset.
+void SetSessionDir(const char *dir);
+const char *SessionId(Hub *hub);
+uint32_t SessionEpoch(Hub *hub);
+// READY body: Satori top-level fields + contract envelope + payload(reasy/logins/capabilities/resume).
+// `capabilities` is borrowed; caller frees the returned tree.
+cJSON *ReadyBody(Hub *hub, const cJSON *capabilities, bool has_resume, bool resume_accepted, uint64_t resume_after);
+// Canonical SHA-256 digest of a capability object (sorted keys, compact JSON, digest field excluded).
+void CapabilityDigest(const cJSON *value, char out[65]);
 // Number of ONLINE logins currently in the hub snapshot. Updated by Apply; the message
 // store waits for this so it does not publish before the login is known (events are dropped).
 extern volatile int g_login_count;
@@ -139,6 +144,7 @@ extern volatile int g_client_count;
 bool PrimaryLogin(char *id, size_t id_size, char *name, size_t name_size);
 const cJSON *FindLogin(Hub *hub, const char *platform, const char *user);
 uint64_t Latest(Hub *hub);
+unsigned HistorySize(Hub *hub);
 bool CanResume(Hub *hub, uint64_t sn);
 bool CanDeliver(Hub *hub, uint64_t cursor, uint64_t replay_until);
 const char *NextEvent(Hub *hub, uint64_t *cursor, uint64_t replay_until);
@@ -157,6 +163,11 @@ struct Request {
     const char *raw;
     size_t size;
     const Multipart *uploads;
+    bool contract_mode = false;
+    const char *idempotency_key = nullptr; // header or params fallback
+    const char *session_id = nullptr;
+    uint32_t session_epoch = 0;
+    uint64_t sequence = 0;
 };
 struct Response {
     int status;

@@ -1,4 +1,5 @@
 #include "tempstore.h"
+#include "media.h"
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -20,8 +21,10 @@ struct Entry {
     char path[1200];
     char content_type[128];
     char original[256]; // the client's file name, as sent
+    char sha256[65];
     size_t size;
     int64_t expires;
+    uint64_t expires_epoch_ms;
     bool used;
     bool writing; // reserved by a TempWriter that has not finished yet
 };
@@ -29,6 +32,20 @@ Entry g_entries[kMaxFiles];
 pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 char g_dir[1024];
 bool g_dir_set = false;
+uint64_t g_stat_uploaded = 0, g_stat_served = 0, g_stat_bytes_served = 0;
+uint64_t g_stat_evicted = 0, g_stat_rejected = 0, g_stat_expired = 0;
+char g_expired_names[32][128];
+int g_expired_next = 0;
+void NoteExpiredLocked(const char *name) {
+    if (!name || !*name || strlen(name) >= sizeof(g_expired_names[0])) return;
+    snprintf(g_expired_names[g_expired_next], sizeof(g_expired_names[0]), "%s", name);
+    g_expired_next = (g_expired_next + 1) % 32;
+}
+uint64_t WallMs() {
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
+}
 
 int64_t NowMs() {
     timespec ts{};
@@ -89,7 +106,10 @@ void Purge() {
     for (auto &entry : g_entries) {
         if (!entry.used || entry.writing || entry.expires > now) continue;
         unlink(entry.path);
+        NoteExpiredLocked(entry.name);
         entry = {};
+        g_stat_evicted++;
+        g_stat_expired++;
     }
 }
 
@@ -169,6 +189,7 @@ struct TempWriter {
     Entry *slot;
     int fd;
     size_t size;
+    Sha256Ctx sha;
 };
 
 namespace {
@@ -202,6 +223,7 @@ TempWriter *TempStoreBegin(const char *filename, const char *content_type) {
             break;
         }
     if (!slot) {
+        g_stat_rejected++;
         pthread_mutex_unlock(&g_mu);
         return nullptr; // The purge should have made room; never evict live data.
     }
@@ -246,6 +268,9 @@ TempWriter *TempStoreBegin(const char *filename, const char *content_type) {
     writer->slot = slot;
     writer->fd = fd;
     writer->size = 0;
+    Sha256Init(&writer->sha);
+    slot->sha256[0] = 0;
+    slot->expires_epoch_ms = WallMs() + kTtlMs;
     pthread_mutex_unlock(&g_mu);
     return writer;
 }
@@ -260,6 +285,7 @@ bool TempStoreWrite(TempWriter *writer, const char *data, size_t size) {
         written += static_cast<size_t>(n);
     }
     writer->size += size;
+    Sha256Update(&writer->sha, data, size);
     return true;
 }
 
@@ -286,6 +312,15 @@ bool TempStoreFinish(TempWriter *writer, char *out, size_t capacity) {
     slot->size = writer->size;
     slot->expires = NowMs() + kTtlMs;
     slot->writing = false;
+    unsigned char digest[32];
+    Sha256Final(&writer->sha, digest);
+    static const char hexes[] = "0123456789abcdef";
+    for (int i = 0; i < 32; ++i) {
+        slot->sha256[i * 2] = hexes[digest[i] >> 4];
+        slot->sha256[i * 2 + 1] = hexes[digest[i] & 15];
+    }
+    slot->sha256[64] = 0;
+    g_stat_uploaded++;
     snprintf(out, capacity, "%s", slot->name);
     Release(writer);
     pthread_mutex_unlock(&g_mu);
@@ -341,7 +376,10 @@ const TempFile *TempStoreGet(const char *name) {
         if (!entry.used || strcmp(entry.name, name)) continue;
         if (entry.expires <= now) {
             unlink(entry.path);
+            NoteExpiredLocked(entry.name);
             entry = {};
+            g_stat_expired++;
+            g_stat_evicted++;
             break;
         }
         struct stat info{};
@@ -352,17 +390,81 @@ const TempFile *TempStoreGet(const char *name) {
         // Copy into thread-local storage: the table entry can be evicted or expired by the
         // server thread while an async message.create is still opening the path.
         static thread_local TempFile file;
-        static thread_local char path[1200], type[128];
+        static thread_local char path[1200], type[128], original[256], sha[65];
         snprintf(path, sizeof(path), "%s", entry.path);
         snprintf(type, sizeof(type), "%s", entry.content_type);
+        snprintf(original, sizeof(original), "%s", entry.original);
+        snprintf(sha, sizeof(sha), "%s", entry.sha256);
         file.path = path;
         file.content_type = type;
+        file.original = original;
+        file.sha256 = sha;
         file.size = entry.size;
+        file.expires_at_ms = entry.expires_epoch_ms;
+        file.ttl_ms = kTtlMs;
         result = &file;
         break;
     }
     pthread_mutex_unlock(&g_mu);
     return result;
+}
+
+bool TempStoreStateDir(char *out, size_t capacity) {
+    if (!out || capacity < 2) return false;
+    pthread_mutex_lock(&g_mu);
+    if (!EnsureDirLocked()) {
+        pthread_mutex_unlock(&g_mu);
+        return false;
+    }
+    char root[1024];
+    snprintf(root, sizeof(root), "%s", g_dir);
+    pthread_mutex_unlock(&g_mu);
+    char *slash = strrchr(root, '/');
+    if (slash && !strcmp(slash + 1, "tmp")) *slash = 0;
+    if (mkdir(root, 0700) && errno != EEXIST) return false;
+    if (strlen(root) >= capacity) return false;
+    strcpy(out, root);
+    return true;
+}
+
+void TempStoreNoteServed(size_t bytes) {
+    pthread_mutex_lock(&g_mu);
+    g_stat_served++;
+    g_stat_bytes_served += bytes;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void TempStoreStatsGet(TempStoreStats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&g_mu);
+    Purge();
+    out->uploaded = g_stat_uploaded;
+    out->served = g_stat_served;
+    out->bytes_served = g_stat_bytes_served;
+    out->evicted = g_stat_evicted;
+    out->rejected = g_stat_rejected;
+    out->expired = g_stat_expired;
+    for (const auto &entry : g_entries) {
+        if (entry.used && !entry.writing) {
+            out->live_files++;
+            out->live_bytes += entry.size;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+bool TempStoreRecentlyExpired(const char *name) {
+    if (!name || !*name) return false;
+    pthread_mutex_lock(&g_mu);
+    bool found = false;
+    for (const auto &expired : g_expired_names)
+        if (expired[0] && !strcmp(expired, name)) {
+            found = true;
+            break;
+        }
+    pthread_mutex_unlock(&g_mu);
+    return found;
 }
 
 bool TempStoreResolveLink(const char *url, char *out, size_t capacity) {
