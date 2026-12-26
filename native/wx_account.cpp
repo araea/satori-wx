@@ -459,6 +459,21 @@ char *AccountEvent(const char *type, const Account &account, int sn) {
     for (size_t i = 0; i < feature_count; ++i) cJSON_AddItemToArray(features, cJSON_CreateString(features_list[i]));
     if (!removed) {
         cJSON_AddStringToObject(login, "platform", "wechat");
+        cJSON *profile = cJSON_CreateObject();
+        if (profile) {
+            cJSON_AddItemToObject(login, "platform_profile", profile);
+            cJSON_AddStringToObject(profile, "platform", "wechat");
+            cJSON_AddStringToObject(profile, "adapter", "satori-wx");
+            cJSON *aliases = cJSON_CreateArray();
+            if (aliases) {
+                cJSON_AddItemToArray(aliases, cJSON_CreateString("wx"));
+                cJSON_AddItemToArray(aliases, cJSON_CreateString("wechat"));
+                cJSON_AddItemToObject(profile, "aliases", aliases);
+            }
+            cJSON_AddStringToObject(profile, "private_prefix", "");
+            cJSON_AddStringToObject(profile, "group_prefix", "");
+            cJSON_AddStringToObject(profile, "self_chat", "filehelper");
+        }
         cJSON *user = cJSON_CreateObject();
         if (!user) {
             cJSON_Delete(root);

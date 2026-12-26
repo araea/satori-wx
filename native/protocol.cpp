@@ -1173,6 +1173,10 @@ char *Apply(Hub *hub, const char *json, bool meta) {
             cJSON_Delete(body);
             return nullptr;
         }
+        if (copy && cJSON_IsObject(copy)) {
+            cJSON_DeleteItemFromObjectCaseSensitive(copy, "session_epoch");
+            cJSON_AddNumberToObject(copy, "session_epoch", static_cast<double>(hub->session_epoch));
+        }
         cJSON *next_logins = cJSON_GetObjectItemCaseSensitive(next_meta, "logins");
         bool ok = true;
         if (removed)

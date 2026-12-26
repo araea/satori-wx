@@ -6,6 +6,7 @@
 #include "wx_room.h"
 #include "wx_send.h"
 #include "wx_voice.h"
+#include <pthread.h>
 #include "wx_store.h"
 #include "media.h"
 #include "mp4_probe.h"
@@ -21,6 +22,72 @@ namespace satori {
 namespace {
 constexpr size_t kOutgoingMax = 4000;
 constexpr size_t kImages = 4;
+
+// message.create 幂等缓存：同一账号、同一 idempotency_key 只产生一次发送结果。
+struct IdemEntry {
+    char key[384];
+    int status;
+    char *body;
+    unsigned long long at_ms;
+};
+constexpr int kIdemSlots = 64;
+pthread_mutex_t g_idem_mu = PTHREAD_MUTEX_INITIALIZER;
+IdemEntry g_idem[kIdemSlots];
+int g_idem_next = 0;
+
+unsigned long long IdemNowMs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<unsigned long long>(ts.tv_sec) * 1000ULL + ts.tv_nsec / 1000000ULL;
+}
+cJSON *IdemLookup(const char *key, int *status) {
+    if (!key || !*key) return nullptr;
+    pthread_mutex_lock(&g_idem_mu);
+    cJSON *out = nullptr;
+    for (int i = 0; i < kIdemSlots; ++i) {
+        if (g_idem[i].body && !strcmp(g_idem[i].key, key)) {
+            if (IdemNowMs() - g_idem[i].at_ms < 30 * 60 * 1000ULL) {
+                out = cJSON_Parse(g_idem[i].body);
+                if (status) *status = g_idem[i].status;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_idem_mu);
+    return out;
+}
+void IdemStore(const char *key, int status, const cJSON *body) {
+    if (!key || !*key || !body || status < 200 || status >= 300) return;
+    char *text = cJSON_PrintUnformatted(body);
+    if (!text) return;
+    pthread_mutex_lock(&g_idem_mu);
+    int slot = -1;
+    for (int i = 0; i < kIdemSlots; ++i) {
+        if (!g_idem[i].body || !strcmp(g_idem[i].key, key)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = g_idem_next;
+        g_idem_next = (g_idem_next + 1) % kIdemSlots;
+    }
+    free(g_idem[slot].body);
+    snprintf(g_idem[slot].key, sizeof(g_idem[slot].key), "%s", key);
+    g_idem[slot].status = status;
+    g_idem[slot].body = text;
+    g_idem[slot].at_ms = IdemNowMs();
+    pthread_mutex_unlock(&g_idem_mu);
+}
+char *IdemKey(const Request &request) {
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(request.params, "idempotency_key");
+    const char *idem = cJSON_IsString(value) ? value->valuestring : "";
+    if (!idem || !*idem) return nullptr;
+    char *key = static_cast<char *>(malloc(384));
+    if (!key) return nullptr;
+    snprintf(key, 384, "%s|%s|%s", request.platform ? request.platform : "", request.user ? request.user : "", idem);
+    return key;
+}
 
 const char *Text(const Request &request, const char *key) {
     const cJSON *value = cJSON_GetObjectItemCaseSensitive(request.params, key);
@@ -1116,7 +1183,23 @@ Response Call(void *, const Request &request) {
     const char *name = request.method->name;
     Store *store = LiveStore();
 
-    if (!strcmp(name, "message.create")) return CreateMessages(request, store);
+    if (!strcmp(name, "message.create")) {
+        char *idem_key = IdemKey(request);
+        if (idem_key) {
+            int cached_status = 0;
+            cJSON *cached = IdemLookup(idem_key, &cached_status);
+            if (cached) {
+                free(idem_key);
+                return {cached_status, cached};
+            }
+        }
+        Response response = CreateMessages(request, store);
+        if (idem_key) {
+            IdemStore(idem_key, response.status, response.body);
+            free(idem_key);
+        }
+        return response;
+    }
 
     if (!strcmp(name, "message.delete")) {
         const char *channel_id = Text(request, "channel_id");

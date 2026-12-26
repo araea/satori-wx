@@ -152,6 +152,21 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
     cJSON_AddStringToObject(object, "adapter", "satori-wx");
     cJSON_AddStringToObject(object, "version", SATORI_WX_VERSION);
     cJSON_AddStringToObject(object, "platform", "wechat");
+    cJSON *profile = cJSON_CreateObject();
+    if (profile) {
+        cJSON_AddItemToObject(object, "platform_profile", profile);
+        cJSON_AddStringToObject(profile, "platform", "wechat");
+        cJSON_AddStringToObject(profile, "adapter", "satori-wx");
+        cJSON *aliases = cJSON_CreateArray();
+        if (aliases) {
+            cJSON_AddItemToArray(aliases, cJSON_CreateString("wx"));
+            cJSON_AddItemToArray(aliases, cJSON_CreateString("wechat"));
+            cJSON_AddItemToObject(profile, "aliases", aliases);
+        }
+        cJSON_AddStringToObject(profile, "private_prefix", "");
+        cJSON_AddStringToObject(profile, "group_prefix", "");
+        cJSON_AddStringToObject(profile, "self_chat", "filehelper");
+    }
     // The events this backend can raise, so a client can tell "nothing happened" from "cannot".
     static const char *const kEvents[] = {
         "message-created",      "message-deleted", "guild-added",    "guild-removed",  "guild-member-added",
