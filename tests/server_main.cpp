@@ -2,6 +2,7 @@
 #include "protocol.h"
 #include "multipart.h"
 #include "wx_adapter.h"
+#include "version.h"
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -83,6 +84,39 @@ satori::Response Call(void *, const satori::Request &r) {
     }
     return {200, result};
 }
+// Fixture-only capability payload with the same contract vocabulary the production module
+// adds, so host-side protocol tests can validate negotiation without loading WeChat.
+void FixtureStatus(cJSON *object, bool capabilities) {
+    if (!capabilities) return;
+    cJSON_AddStringToObject(object, "contract", "satori-link/v1");
+    cJSON_AddStringToObject(object, "adapter", "test-fixture");
+    cJSON_AddStringToObject(object, "version", SATORI_WX_VERSION);
+    cJSON_AddStringToObject(object, "platform", "wechat");
+    const cJSON *standard = cJSON_GetObjectItemCaseSensitive(object, "standard_methods");
+    cJSON *methods = cJSON_CreateArray();
+    for (const cJSON *m = standard ? standard->child : nullptr; m; m = m->next)
+        if (cJSON_IsString(m)) cJSON_AddItemToArray(methods, cJSON_CreateString(m->valuestring));
+    cJSON_AddItemToObject(object, "methods", methods);
+    static const char *const events[] = {"message-created", "message-deleted", "login-updated"};
+    static const char *const elements[] = {"text", "at", "img", "video", "audio", "file", "quote"};
+    static const char *const actions[] = {"capabilities", "status"};
+    static const char *const unsupported[] = {"message.update", "reaction.clear"};
+    cJSON_AddItemToObject(object, "events", cJSON_CreateStringArray(events, 3));
+    cJSON_AddItemToObject(object, "event_types", cJSON_CreateStringArray(events, 3));
+    cJSON_AddItemToObject(object, "elements", cJSON_CreateStringArray(elements, 7));
+    cJSON_AddItemToObject(object, "message_elements", cJSON_CreateStringArray(elements, 7));
+    cJSON_AddItemToObject(object, "actions", cJSON_CreateStringArray(actions, 2));
+    cJSON_AddItemToObject(object, "unsupported", cJSON_CreateStringArray(unsupported, 2));
+    cJSON *limits = cJSON_CreateObject();
+    cJSON_AddNumberToObject(limits, "upload_bytes", static_cast<double>(1ull << 30));
+    cJSON_AddNumberToObject(limits, "inline_media_bytes", static_cast<double>(12u << 20));
+    cJSON_AddNumberToObject(limits, "inline_image_bytes", static_cast<double>(8u << 20));
+    cJSON_AddNumberToObject(limits, "message_elements", 8);
+    cJSON_AddNumberToObject(limits, "messages_per_request", 16);
+    cJSON_AddNumberToObject(limits, "images_per_message", 4);
+    cJSON_AddNumberToObject(limits, "send_timeout_ms", 12000);
+    cJSON_AddItemToObject(object, "limits", limits);
+}
 } // namespace
 int main(int argc, char **) {
     satori::Config config;
@@ -135,6 +169,7 @@ int main(int argc, char **) {
     printf("%u\n", ntohs(address.sin_port));
     fflush(stdout);
     satori::SetMediaResolver(Media);
+    satori::SetStatusProvider(FixtureStatus);
     const satori::Backend backend{nullptr, Call};
     satori::Run(fd, config, bus, fixture ? &backend : nullptr);
 }

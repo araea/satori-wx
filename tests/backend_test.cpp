@@ -250,6 +250,11 @@ const char *Code(const Outcome &outcome) {
     const cJSON *error = outcome.body ? cJSON_GetObjectItemCaseSensitive(outcome.body, "code") : nullptr;
     return cJSON_IsString(error) ? error->valuestring : "";
 }
+
+const char *Field(const Outcome &outcome, const char *name) {
+    const cJSON *value = outcome.body ? cJSON_GetObjectItemCaseSensitive(outcome.body, name) : nullptr;
+    return cJSON_IsString(value) ? value->valuestring : "";
+}
 } // namespace
 
 int main() {
@@ -260,6 +265,9 @@ int main() {
         const Outcome outcome = Create("a &amp; b<br/>c <at id=\"7\"/><quote id=\"404\"/>");
         Check(outcome.status == 502 && !strcmp(Code(outcome), "send_failed"),
               "text content reaches the sender (flattened, elements dropped)");
+        Check(!strcmp(Field(outcome, "category"), "platform_error") &&
+                  !strcmp(Field(outcome, "retry_class"), "never") && *Field(outcome, "diagnostic_ref"),
+              "send_failed carries platform_error/never with a diagnostic reference");
         cJSON_Delete(outcome.body);
     }
 
@@ -300,6 +308,8 @@ int main() {
         const Outcome outcome = Create(content);
         Check(outcome.status == 400 && !strcmp(Code(outcome), "media_unsupported"),
               "a file that is not a picture is refused");
+        Check(!strcmp(Field(outcome, "category"), "unsupported") && !strcmp(Field(outcome, "retry_class"), "never"),
+              "media_unsupported carries unsupported/never");
         cJSON_Delete(outcome.body);
     }
     {
@@ -547,6 +557,9 @@ int main() {
         Outcome unavailable = Create(content);
         Check(unavailable.status == 502 && !strcmp(Code(unavailable), "store_unavailable") && g_call_count == 0,
               "a missing watermark prevents dispatch instead of claiming an old file");
+        Check(!strcmp(Field(unavailable, "category"), "platform_error") &&
+                  !strcmp(Field(unavailable, "retry_class"), "never"),
+              "store_unavailable carries platform_error/never");
         cJSON_Delete(unavailable.body);
         g_watermark = 0;
         g_file_misses = 2;

@@ -103,14 +103,26 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(body['native'])
         self.assertEqual(body['backend'], 'unavailable')
     def test_auth(self):
-        self.assertEqual(self.http(auth=None)[0], 401)
-        self.assertEqual(self.http(auth='b' * 64)[0], 403)
+        status, body = self.http(auth=None)
+        self.assertEqual(status, 401)
+        self.assertEqual((body['category'], body['retry_class']), ('permission_denied', 'never'))
+        status, body = self.http(auth='b' * 64)
+        self.assertEqual(status, 403)
+        self.assertEqual((body['category'], body['retry_class']), ('permission_denied', 'never'))
     def test_routes(self):
-        self.assertEqual(self.http('/v1/login.list')[0], 404) # Not a Satori v1 API.
-        self.assertEqual(self.http(method='GET')[0], 405)
-        self.assertEqual(self.http('/v1/login.get')[0], 400)
+        status, body = self.http('/v1/login.list')
+        self.assertEqual(status, 404) # Not a Satori v1 API.
+        self.assertEqual((body['category'], body['retry_class']), ('unsupported', 'never'))
+        status, body = self.http(method='GET')
+        self.assertEqual(status, 405)
+        self.assertEqual((body['category'], body['retry_class']), ('unsupported', 'never'))
+        status, body = self.http('/v1/login.get')
+        self.assertEqual(status, 400)
+        self.assertEqual((body['category'], body['retry_class']), ('permission_denied', 'never'))
         h = {'Satori-Platform': 'wechat', 'Satori-User-ID': 'test'}
-        self.assertEqual(self.http('/v1/login.get', headers=h)[0], 403)
+        status, body = self.http('/v1/login.get', headers=h)
+        self.assertEqual(status, 403)
+        self.assertEqual((body['category'], body['retry_class']), ('permission_denied', 'never'))
         self.assertEqual(self.http('/v1/message.create', body=b'{"channel_id":"x","content":"hello"}', headers=h)[0], 403)
     def test_pat_endpoint(self):
         # The pat route follows the account rules of the rpc methods; without a backend
@@ -127,7 +139,9 @@ class ServerTests(unittest.TestCase):
     def test_valid_json(self):
         self.assertEqual(self.http(body=b'{"x":[-0.1e+2,"\\u4f60\\u597d",true,null]}')[0], 200)
     def test_size_limits(self):
-        self.assertEqual(self.http(body=b'a' * 16385)[0], 413)
+        status, body = self.http(body=b'a' * 16385)
+        self.assertEqual(status, 413)
+        self.assertEqual((body['category'], body['retry_class']), ('invalid_target', 'never'))
         with Wire() as w:
             w.sock.sendall(b'X' * 8192)
             self.assertIn(b'431', w.file.readline())
@@ -150,7 +164,14 @@ class ServerTests(unittest.TestCase):
             op, payload = w.identify()
             ready = json.loads(payload)
             extension = ready['body'].pop('satori_wx')  # the process identity: an integer sequence and a session id
-            self.assertEqual((op, ready), (1, {'op': 4, 'body': {'logins': [], 'proxy_urls': []}}))
+            self.assertEqual(op, 1)
+            self.assertEqual(ready['op'], 4)
+            self.assertEqual(ready['body']['logins'], [])
+            self.assertEqual(ready['body']['proxy_urls'], [])
+            self.assertEqual(ready['body']['contract'], 'satori-link/v1')
+            self.assertEqual(ready['body']['session']['epoch'], int(extension['session_id']) // 1000)
+            self.assertEqual(ready['body']['sequence'], extension['sn'])
+            self.assertEqual(ready['body']['timestamp_ms'], int(extension['session_id']))
             self.assertIsInstance(extension['sn'], int)  # never `1.79e+15`: integer parsers refuse floats
             self.assertEqual(str(extension['sn']), payload.decode().split('"sn":')[1].split('}')[0])
             w.send('{"op":1}')

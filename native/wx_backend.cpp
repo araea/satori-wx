@@ -80,11 +80,26 @@ cJSON *SentMessage(Store *store, const char *channel_id, const char *content, lo
 Response Failure(const char *code, const char *detail, bool rejected) {
     cJSON *body = cJSON_CreateObject();
     if (!body) return {502, nullptr};
+    const bool unconfirmed = strstr(code, "unconfirmed") != nullptr;
+    const bool unsupported = strstr(code, "unsupported") != nullptr || strstr(code, "not_supported") != nullptr;
+    cJSON_AddStringToObject(body, "contract", "satori-link/v1");
     cJSON_AddStringToObject(body, "code", code);
     cJSON_AddStringToObject(body, "message", detail && *detail ? detail : code);
-    // Distinguishes "refused by policy" (disabled, pacing) from a send that
-    // actually reached WeChat and failed.
-    if (rejected) cJSON_AddBoolToObject(body, "rejected", true);
+    const char *category = unconfirmed   ? "outcome_unknown"
+                           : unsupported ? "unsupported"
+                           : rejected    ? "temporarily_unavailable"
+                                         : "platform_error";
+    const char *retry = unconfirmed ? "unknown_outcome" : (unsupported || !rejected) ? "never" : "safe";
+    cJSON_AddStringToObject(body, "category", category);
+    cJSON_AddStringToObject(body, "retry_class", retry);
+    cJSON_AddStringToObject(body, "diagnostic_ref", "diag://satori-wx/send");
+    cJSON *platform = cJSON_CreateObject();
+    if (platform) {
+        cJSON_AddItemToObject(body, "platform_error", platform);
+        // Distinguishes "refused by policy" (disabled, pacing) from a send that
+        // actually reached WeChat and failed; platform details stay off the standard layer.
+        if (rejected) cJSON_AddBoolToObject(platform, "rejected", true);
+    }
     return {502, body};
 }
 
@@ -92,8 +107,12 @@ Response Failure(const char *code, const char *detail, bool rejected) {
 Response BadRequest(const char *code, const char *detail) {
     cJSON *body = cJSON_CreateObject();
     if (!body) return {400, nullptr};
+    cJSON_AddStringToObject(body, "contract", "satori-link/v1");
     cJSON_AddStringToObject(body, "code", code);
     cJSON_AddStringToObject(body, "message", detail && *detail ? detail : code);
+    const bool unsupported = strstr(code, "unsupported") != nullptr;
+    cJSON_AddStringToObject(body, "category", unsupported ? "unsupported" : "invalid_target");
+    cJSON_AddStringToObject(body, "retry_class", "never");
     return {400, body};
 }
 
@@ -476,8 +495,10 @@ cJSON *SentMediaMessage(Store *store, const char *channel_id, long long local_id
 // A failure partway through a multi-message request says how much had already gone out.
 Response FailureAfter(const char *code, const char *detail, bool rejected, size_t already_sent) {
     Response response = Failure(code, detail, rejected);
-    if (response.body && already_sent)
-        cJSON_AddNumberToObject(response.body, "sent", static_cast<double>(already_sent));
+    if (response.body && already_sent) {
+        cJSON *platform = cJSON_GetObjectItemCaseSensitive(response.body, "platform_error");
+        if (platform) cJSON_AddNumberToObject(platform, "sent", static_cast<double>(already_sent));
+    }
     return response;
 }
 

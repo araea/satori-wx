@@ -24,9 +24,23 @@
 #include <time.h>
 #include <unistd.h>
 
-// Every error body is {"code": "<machine-readable slug>", "message": "<text>"}: clients branch on
-// `code`. The two arguments are string literals, so the body is a compile-time constant.
-#define ERROR_BODY(slug, text) "{\"code\":\"" slug "\",\"message\":\"" text "\"}"
+// Every error body keeps the legacy `code`/`message` pair and carries the versioned contract
+// classification. Backend-specific diagnostics stay behind a searchable reference.
+#define ERROR_BODY(slug, text)                                                                                         \
+    "{\"contract\":\"satori-link/v1\",\"code\":\"" slug "\",\"message\":\"" text                                       \
+    "\",\"category\":\"platform_error\",\"retry_class\":\"never\",\"diagnostic_ref\":\"diag://satori-wx\"}"
+#define ERROR_UNSUPPORTED_BODY(slug, text)                                                                             \
+    "{\"contract\":\"satori-link/v1\",\"code\":\"" slug "\",\"message\":\"" text                                       \
+    "\",\"category\":\"unsupported\",\"retry_class\":\"never\"}"
+#define ERROR_INVALID_TARGET_BODY(slug, text)                                                                          \
+    "{\"contract\":\"satori-link/v1\",\"code\":\"" slug "\",\"message\":\"" text                                       \
+    "\",\"category\":\"invalid_target\",\"retry_class\":\"never\"}"
+#define ERROR_TEMP_BODY(slug, text)                                                                                    \
+    "{\"contract\":\"satori-link/v1\",\"code\":\"" slug "\",\"message\":\"" text                                       \
+    "\",\"category\":\"temporarily_unavailable\",\"retry_class\":\"safe\"}"
+#define ERROR_PERMISSION_BODY(slug, text)                                                                              \
+    "{\"contract\":\"satori-link/v1\",\"code\":\"" slug "\",\"message\":\"" text                                       \
+    "\",\"category\":\"permission_denied\",\"retry_class\":\"never\"}"
 
 namespace satori {
 namespace {
@@ -442,7 +456,7 @@ void StreamFile(Client &c, int fd, const char *content_type, const char *range, 
     struct stat info{};
     if (fstat(fd, &info) || !S_ISREG(info.st_mode)) {
         close(fd);
-        RawJson(c, 404, "Not Found", ERROR_BODY("not_found", "not found"));
+        RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("not_found", "not found"));
         return;
     }
     const uint64_t size = static_cast<uint64_t>(info.st_size);
@@ -518,25 +532,25 @@ bool PercentDecode(const char *in, char *out, size_t capacity) {
 void Proxy(Client &c, Hub *hub, const char *raw_url, const char *range, bool head) {
     char url_buf[2048];
     if (!PercentDecode(raw_url, url_buf, sizeof(url_buf))) {
-        RawJson(c, 400, "Bad Request", ERROR_BODY("invalid_url", "invalid url"));
+        RawJson(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_url", "invalid url"));
         return;
     }
     const char *url = url_buf;
     if (!strncmp(url, "internal:", 9)) {
         const char *platform = url + 9, *slash = strchr(platform, '/');
         if (!slash || slash == platform) {
-            RawJson(c, 400, "Bad Request", ERROR_BODY("invalid_internal_url", "invalid internal url"));
+            RawJson(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_internal_url", "invalid internal url"));
             return;
         }
         const char *user = slash + 1, *slash2 = strchr(user, '/');
         if (!slash2 || slash2 == user || !slash2[1]) {
-            RawJson(c, 400, "Bad Request", ERROR_BODY("invalid_internal_url", "invalid internal url"));
+            RawJson(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_internal_url", "invalid internal url"));
             return;
         }
         char platform_buf[64], user_buf[160];
         const size_t platform_size = slash - platform, user_size = slash2 - user;
         if (platform_size >= sizeof(platform_buf) || user_size >= sizeof(user_buf)) {
-            RawJson(c, 400, "Bad Request", ERROR_BODY("invalid_internal_url", "invalid internal url"));
+            RawJson(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_internal_url", "invalid internal url"));
             return;
         }
         memcpy(platform_buf, platform, platform_size);
@@ -544,19 +558,19 @@ void Proxy(Client &c, Hub *hub, const char *raw_url, const char *range, bool hea
         memcpy(user_buf, user, user_size);
         user_buf[user_size] = 0;
         if (!FindLogin(hub, platform_buf, user_buf)) {
-            RawJson(c, 404, "Not Found", ERROR_BODY("login_not_found", "login not found"));
+            RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("login_not_found", "login not found"));
             return;
         }
         const char *path = slash2 + 1;
         if (!strncmp(path, "_tmp/", 5)) {
             const TempFile *file = TempStoreGet(path + 5);
             if (!file) {
-                RawJson(c, 404, "Not Found", ERROR_BODY("not_found", "not found"));
+                RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("not_found", "not found"));
                 return;
             }
             const int fd = open(file->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
             if (fd < 0) {
-                RawJson(c, 404, "Not Found", ERROR_BODY("not_found", "not found"));
+                RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("not_found", "not found"));
                 return;
             }
             StreamFile(c, fd, file->content_type, range, head);
@@ -566,19 +580,19 @@ void Proxy(Client &c, Hub *hub, const char *raw_url, const char *range, bool hea
         if (g_media_resolver && g_media_resolver(user_buf, path, &media)) {
             const int fd = open(media.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
             if (fd < 0) {
-                RawJson(c, 404, "Not Found", ERROR_BODY("not_found", "not found"));
+                RawJson(c, 404, "Not Found", ERROR_INVALID_TARGET_BODY("not_found", "not found"));
                 return;
             }
             StreamFile(c, fd, media.content_type, range, head);
             return;
         }
-        RawJson(c, 404, "Not Found", ERROR_BODY("unknown_internal_route", "unknown internal route"));
+        RawJson(c, 404, "Not Found", ERROR_UNSUPPORTED_BODY("unknown_internal_route", "unknown internal route"));
         return;
     }
     const bool http = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
     const char *host = url + (http ? (url[4] == 's' ? 8 : 7) : 0);
     if (!http || !*host || *host == '/' || *host == '?' || *host == '#') {
-        RawJson(c, 400, "Bad Request", ERROR_BODY("invalid_url", "invalid url"));
+        RawJson(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_url", "invalid url"));
         return;
     }
     const cJSON *urls = cJSON_GetObjectItemCaseSensitive(Meta(hub), "proxy_urls");
@@ -586,10 +600,10 @@ void Proxy(Client &c, Hub *hub, const char *raw_url, const char *range, bool hea
         if (cJSON_IsString(p) && *p->valuestring && !strncmp(url, p->valuestring, strlen(p->valuestring))) {
             // Advertised prefixes are never registered: this build has no outbound HTTP client.
             RawJson(c, 501, "Not Implemented",
-                    ERROR_BODY("proxy_not_implemented", "proxying external urls is not implemented"));
+                    ERROR_UNSUPPORTED_BODY("proxy_not_implemented", "proxying external urls is not implemented"));
             return;
         }
-    RawJson(c, 403, "Forbidden", ERROR_BODY("forbidden", "proxy url not allowed"));
+    RawJson(c, 403, "Forbidden", ERROR_PERMISSION_BODY("forbidden", "proxy url not allowed"));
 }
 // A platform or user id that is safe to put in an internal: link and a file name.
 bool ValidLoginPart(const char *id, size_t capacity = 128) {
@@ -605,11 +619,11 @@ bool ValidLoginPart(const char *id, size_t capacity = 128) {
 }
 void Upload(Client &c, const char *platform, const char *user, const Multipart *uploads) {
     if (!uploads || !uploads->count || !ValidLoginPart(platform) || !ValidLoginPart(user)) {
-        Reply(c, 400, "Bad Request", ERROR_BODY("invalid_upload", "invalid upload"));
+        Reply(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_upload", "invalid upload"));
         return;
     }
     if (!TempStoreAvailable()) {
-        Reply(c, 501, "Not Implemented", ERROR_BODY("upload_unavailable", "upload temp store unavailable"));
+        Reply(c, 501, "Not Implemented", ERROR_TEMP_BODY("upload_unavailable", "upload temp store unavailable"));
         return;
     }
     cJSON *result = cJSON_CreateObject();
@@ -797,7 +811,7 @@ void UploadPump(Client &c) {
         return;
     }
     if (state == UploadState::Bad) {
-        Reply(c, 400, "Bad Request", ERROR_BODY("invalid_upload", "invalid upload"));
+        Reply(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_upload", "invalid upload"));
         UploadFree(job);
         c.upload = nullptr;
         return;
@@ -853,13 +867,15 @@ bool HeaderToken(const char *list, const char *token) {
     }
     return false;
 }
-void Bad(Client &c) { Reply(c, 400, "Bad Request", ERROR_BODY("invalid_request", "invalid request")); }
+void Bad(Client &c) { Reply(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_request", "invalid request")); }
 // Answers 400 and reports "stop" to the caller in one expression.
 bool Refuse(Client &c) {
     Bad(c);
     return false;
 }
-void TooLarge(Client &c) { Reply(c, 413, "Content Too Large", ERROR_BODY("payload_too_large", "payload too large")); }
+void TooLarge(Client &c) {
+    Reply(c, 413, "Content Too Large", ERROR_INVALID_TARGET_BODY("payload_too_large", "payload too large"));
+}
 void OutOfMemory(Client &c) { Reply(c, 503, "Service Unavailable", ERROR_BODY("out_of_memory", "out of memory")); }
 // Prints `value` (borrowed) as a 200 body; a failed print answers 500.
 void ReplyJson(Client &c, const cJSON *value) {
@@ -879,11 +895,11 @@ void ReplyOwned(Client &c, cJSON *result) {
 // Bearer token check; answers 401 / 403 itself and returns false when it fails.
 bool Authorize(Client &c, const Config &config, const char *auth) {
     if (!*auth) {
-        Reply(c, 401, "Unauthorized", ERROR_BODY("missing_token", "missing token"));
+        Reply(c, 401, "Unauthorized", ERROR_PERMISSION_BODY("missing_token", "missing token"));
         return false;
     }
     if (strncasecmp(auth, "Bearer ", 7) || !EqualToken(config.token, auth + 7)) {
-        Reply(c, 403, "Forbidden", ERROR_BODY("invalid_token", "invalid token"));
+        Reply(c, 403, "Forbidden", ERROR_PERMISSION_BODY("invalid_token", "invalid token"));
         return false;
     }
     return true;
@@ -893,11 +909,11 @@ const cJSON *ResolveLogin(Client &c, Hub *hub, const Head &head) {
     const char *platform = head.Get("Satori-Platform"), *user = head.Get("Satori-User-ID");
     if (!*platform || !*user) {
         Reply(c, 400, "Bad Request",
-              ERROR_BODY("missing_login_headers", "missing Satori-Platform or Satori-User-ID header"));
+              ERROR_PERMISSION_BODY("missing_login_headers", "missing Satori-Platform or Satori-User-ID header"));
         return nullptr;
     }
     const cJSON *login = FindLogin(hub, platform, user);
-    if (!login) Reply(c, 403, "Forbidden", ERROR_BODY("login_not_found", "login not found"));
+    if (!login) Reply(c, 403, "Forbidden", ERROR_PERMISSION_BODY("login_not_found", "login not found"));
     return login;
 }
 bool LoginOnline(const cJSON *login) { return cJSON_GetObjectItemCaseSensitive(login, "status")->valuedouble == 1; }
@@ -923,12 +939,13 @@ bool ReadHead(Client &c, Head *head) {
     if (!end) {
         if (c.used >= kHeader)
             Reply(c, 431, "Request Header Fields Too Large",
-                  ERROR_BODY("headers_too_large", "request headers too large"));
+                  ERROR_INVALID_TARGET_BODY("headers_too_large", "request headers too large"));
         return false;
     }
     const size_t length = end - c.input + 4;
     if (length > kHeader) {
-        Reply(c, 431, "Request Header Fields Too Large", ERROR_BODY("headers_too_large", "request headers too large"));
+        Reply(c, 431, "Request Header Fields Too Large",
+              ERROR_INVALID_TARGET_BODY("headers_too_large", "request headers too large"));
         return false;
     }
     memcpy(head->text, c.input, length);
@@ -995,31 +1012,32 @@ bool ParseLength(Client &c, const char *text, uint64_t *out) {
 void StartUpload(Client &c, const Config &config, Hub *hub, const Head &head, uint64_t announced, bool wants_continue) {
     if (!Authorize(c, config, head.Get("Authorization"))) return;
     if (strcmp(head.method, "POST")) {
-        Reply(c, 405, "Method Not Allowed", ERROR_BODY("method_not_allowed", "method not allowed"));
+        Reply(c, 405, "Method Not Allowed", ERROR_UNSUPPORTED_BODY("method_not_allowed", "method not allowed"));
         return;
     }
     const char *content_type = head.Get("Content-Type");
     if (!MultipartType(content_type)) {
-        Reply(c, 415, "Unsupported Media Type", ERROR_BODY("unsupported_media_type", "expected application/json"));
+        Reply(c, 415, "Unsupported Media Type",
+              ERROR_UNSUPPORTED_BODY("unsupported_media_type", "expected application/json"));
         return;
     }
     const cJSON *login = ResolveLogin(c, hub, head);
     if (!login) return;
     if (!LoginOnline(login)) {
-        Reply(c, 503, "Service Unavailable", ERROR_BODY("login_offline", "login offline"));
+        Reply(c, 503, "Service Unavailable", ERROR_TEMP_BODY("login_offline", "login offline"));
         return;
     }
     if (!LoginServes(login, "upload.create")) {
-        Reply(c, 404, "Not Found", ERROR_BODY("unsupported_method", "unsupported method"));
+        Reply(c, 404, "Not Found", ERROR_UNSUPPORTED_BODY("unsupported_method", "unsupported method"));
         return;
     }
     if (!TempStoreAvailable()) {
-        Reply(c, 501, "Not Implemented", ERROR_BODY("upload_unavailable", "upload temp store unavailable"));
+        Reply(c, 501, "Not Implemented", ERROR_TEMP_BODY("upload_unavailable", "upload temp store unavailable"));
         return;
     }
     const char *platform = head.Get("Satori-Platform"), *user = head.Get("Satori-User-ID");
     if (!ValidLoginPart(platform, sizeof(UploadJob::platform)) || !ValidLoginPart(user, sizeof(UploadJob::user))) {
-        Reply(c, 400, "Bad Request", ERROR_BODY("invalid_upload", "invalid upload"));
+        Reply(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_upload", "invalid upload"));
         return;
     }
     auto *job = static_cast<UploadJob *>(calloc(1, sizeof(UploadJob)));
@@ -1030,7 +1048,7 @@ void StartUpload(Client &c, const Config &config, Hub *hub, const Head &head, ui
     job->stream = UploadBegin(content_type, announced);
     if (!job->stream) {
         free(job);
-        Reply(c, 400, "Bad Request", ERROR_BODY("invalid_upload", "invalid upload"));
+        Reply(c, 400, "Bad Request", ERROR_INVALID_TARGET_BODY("invalid_upload", "invalid upload"));
         return;
     }
     snprintf(job->platform, sizeof(job->platform), "%s", platform);
@@ -1067,7 +1085,7 @@ bool AdmitLargeBody(Client &c, const Config &config, const Head &head, size_t bo
 // GET /v1/events: the WebSocket upgrade.
 void Events(Client &c, const Head &head, size_t body_size) {
     if (strcmp(head.method, "GET")) {
-        Reply(c, 405, "Method Not Allowed", ERROR_BODY("method_not_allowed", "method not allowed"), "GET");
+        Reply(c, 405, "Method Not Allowed", ERROR_UNSUPPORTED_BODY("method_not_allowed", "method not allowed"), "GET");
         return;
     }
     if (body_size || strcasecmp(head.Get("Upgrade"), "websocket") || !HeaderToken(head.Get("Connection"), "upgrade") ||
@@ -1098,7 +1116,8 @@ void Events(Client &c, const Head &head, size_t body_size) {
 void ProxyRoute(Client &c, Hub *hub, const Head &head, size_t body_size) {
     const bool only_head = !strcmp(head.method, "HEAD");
     if (strcmp(head.method, "GET") && !only_head) {
-        Reply(c, 405, "Method Not Allowed", ERROR_BODY("method_not_allowed", "method not allowed"), "GET, HEAD");
+        Reply(c, 405, "Method Not Allowed", ERROR_UNSUPPORTED_BODY("method_not_allowed", "method not allowed"),
+              "GET, HEAD");
         return;
     }
     if (body_size) {
@@ -1166,7 +1185,8 @@ void ServePat(Exchange &x) {
     const cJSON *user_id = cJSON_GetObjectItemCaseSensitive(x.body, "user_id");
     if (!ResolveLogin(x.c, x.hub, x.head)) return;
     if (!g_pat_provider) {
-        Reply(x.c, 501, "Not Implemented", ERROR_BODY("backend_not_implemented", "backend not implemented"));
+        Reply(x.c, 501, "Not Implemented",
+              ERROR_UNSUPPORTED_BODY("backend_not_implemented", "backend not implemented"));
         return;
     }
     if (!cJSON_IsString(channel_id) || !*channel_id->valuestring || !cJSON_IsString(user_id) ||
@@ -1185,9 +1205,17 @@ void ServePat(Exchange &x) {
         ReplyOwned(x.c, nullptr);
         return;
     }
+    cJSON_AddStringToObject(failure, "contract", "satori-link/v1");
     cJSON_AddStringToObject(failure, "code", "pat_failed");
     cJSON_AddStringToObject(failure, "message", detail[0] ? detail : "pat failed");
-    if (rejected) cJSON_AddBoolToObject(failure, "rejected", true);
+    cJSON_AddStringToObject(failure, "category", rejected ? "temporarily_unavailable" : "platform_error");
+    cJSON_AddStringToObject(failure, "retry_class", rejected ? "safe" : "never");
+    cJSON_AddStringToObject(failure, "diagnostic_ref", "diag://satori-wx/pat");
+    cJSON *platform = cJSON_CreateObject();
+    if (platform) {
+        cJSON_AddItemToObject(failure, "platform_error", platform);
+        if (rejected) cJSON_AddBoolToObject(platform, "rejected", true);
+    }
     char *text = cJSON_PrintUnformatted(failure);
     Reply(x.c, 502, "Request Failed", text ? text : "{}");
     free(text);
@@ -1200,7 +1228,8 @@ void ServeWebHook(Exchange &x, bool create) {
     if (ok)
         ok = create ? AddWebHook(x.hooks, url->valuestring, token ? token->valuestring : "")
                     : RemoveWebHook(x.hooks, url->valuestring);
-    Reply(x.c, ok ? 200 : 400, ok ? "OK" : "Bad Request", ok ? "{}" : ERROR_BODY("invalid_webhook", "invalid webhook"));
+    Reply(x.c, ok ? 200 : 400, ok ? "OK" : "Bad Request",
+          ok ? "{}" : ERROR_INVALID_TARGET_BODY("invalid_webhook", "invalid webhook"));
 }
 // A Satori method: needs the login the request names, online and serving it.
 void ServeMethod(Exchange &x, const Method &rpc, const Multipart *uploads, const char *type, const char *data,
@@ -1213,12 +1242,12 @@ void ServeMethod(Exchange &x, const Method &rpc, const Multipart *uploads, const
         return;
     }
     if (!LoginOnline(login)) {
-        Reply(x.c, 503, "Service Unavailable", ERROR_BODY("login_offline", "login offline"));
+        Reply(x.c, 503, "Service Unavailable", ERROR_TEMP_BODY("login_offline", "login offline"));
         return;
     }
     // Internal methods are not login.features; whether they exist is the route table's business.
     if (strncmp(rpc.name, "internal/", 9) && !LoginServes(login, rpc.name)) {
-        Reply(x.c, 404, "Not Found", ERROR_BODY("unsupported_method", "unsupported method"));
+        Reply(x.c, 404, "Not Found", ERROR_UNSUPPORTED_BODY("unsupported_method", "unsupported method"));
         return;
     }
     const char *platform = x.head.Get("Satori-Platform"), *user = x.head.Get("Satori-User-ID");
@@ -1231,7 +1260,8 @@ void ServeMethod(Exchange &x, const Method &rpc, const Multipart *uploads, const
         return;
     }
     if (!x.backend || !x.backend->call) {
-        Reply(x.c, 501, "Not Implemented", ERROR_BODY("backend_not_implemented", "backend not implemented"));
+        Reply(x.c, 501, "Not Implemented",
+              ERROR_UNSUPPORTED_BODY("backend_not_implemented", "backend not implemented"));
         return;
     }
     // message.create is the one method that can wait seconds inside WeChat (picture/video row
@@ -1240,7 +1270,7 @@ void ServeMethod(Exchange &x, const Method &rpc, const Multipart *uploads, const
     if (!strcmp(rpc.name, "message.create")) {
         uint64_t id = 0;
         if (!RpcSubmit(x.c, x.backend, &rpc, const_cast<cJSON *>(x.body), platform, user, &id)) {
-            Reply(x.c, 503, "Service Unavailable", ERROR_BODY("outbound_queue_full", "outbound queue full"));
+            Reply(x.c, 503, "Service Unavailable", ERROR_TEMP_BODY("outbound_queue_full", "outbound queue full"));
             return;
         }
         x.c.async_id = id;
@@ -1275,11 +1305,11 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
     if (!rpc && !strncmp(path, "/v1/", 4)) rpc = FindInternalMethod(path + 4);
     if (!rpc && !strcmp(path + 4, kAtAllQuota.name)) rpc = &kAtAllQuota;
     if (!meta && !status && !capabilities && !webhook_create && !webhook_delete && !pat && !stealth && !rpc) {
-        Reply(c, 404, "Not Found", ERROR_BODY("not_found", "unknown API route"));
+        Reply(c, 404, "Not Found", ERROR_UNSUPPORTED_BODY("not_found", "unknown API route"));
         return;
     }
     if (strcmp(head.method, "POST")) {
-        Reply(c, 405, "Method Not Allowed", ERROR_BODY("method_not_allowed", "method not allowed"));
+        Reply(c, 405, "Method Not Allowed", ERROR_UNSUPPORTED_BODY("method_not_allowed", "method not allowed"));
         return;
     }
     const char *type = head.Get("Content-Type");
@@ -1288,7 +1318,8 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
     Multipart uploads{};
     if (rpc && rpc->upload) {
         if (!MultipartType(type)) {
-            Reply(c, 415, "Unsupported Media Type", ERROR_BODY("unsupported_media_type", "expected application/json"));
+            Reply(c, 415, "Unsupported Media Type",
+                  ERROR_UNSUPPORTED_BODY("unsupported_media_type", "expected application/json"));
             return;
         }
         if (!ParseMultipart(type, data, body_size, &uploads)) {
@@ -1297,7 +1328,8 @@ void Rpc(Client &c, Hub *hub, const Backend *backend, WebHooks *hooks, const Hea
         }
     } else {
         if (body_size && (strncasecmp(type, "application/json", 16) || (type[16] && type[16] != ';'))) {
-            Reply(c, 415, "Unsupported Media Type", ERROR_BODY("unsupported_media_type", "expected application/json"));
+            Reply(c, 415, "Unsupported Media Type",
+                  ERROR_UNSUPPORTED_BODY("unsupported_media_type", "expected application/json"));
             return;
         }
         body = body_size ? Json(data, body_size) : cJSON_CreateObject();
@@ -1349,7 +1381,7 @@ void Http(Client &c, const Config &config, Hub *hub, const Backend *backend, Web
     const char *expect = head.Get("Expect");
     const bool wants_continue = !strcasecmp(expect, "100-continue");
     if (*expect && !wants_continue) {
-        Reply(c, 417, "Expectation Failed", ERROR_BODY("expectation_failed", "expectation failed"));
+        Reply(c, 417, "Expectation Failed", ERROR_INVALID_TARGET_BODY("expectation_failed", "expectation failed"));
         return;
     }
     uint64_t announced = 0;
@@ -1639,7 +1671,8 @@ void Run(int listener, const Config &config, EventBus *bus, const Backend *backe
                         if (c.ws)
                             Close(c, 1009);
                         else
-                            Reply(c, 413, "Content Too Large", ERROR_BODY("payload_too_large", "payload too large"));
+                            Reply(c, 413, "Content Too Large",
+                                  ERROR_INVALID_TARGET_BODY("payload_too_large", "payload too large"));
                     }
                 } else if (!n || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                     Drop(c);

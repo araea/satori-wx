@@ -918,6 +918,9 @@ char *Take(EventBus *bus, bool *meta) {
 }
 struct Hub {
     cJSON *meta;
+    // Contract session epoch is a bounded monotonic wall-clock epoch. `epoch` remains the
+    // disjoint sequence floor used by the legacy Satori replay implementation.
+    uint32_t session_epoch;
     uint64_t epoch, latest, floor, lost_through;
     unsigned head, count;
     size_t bytes;
@@ -942,6 +945,8 @@ Hub *CreateHub() {
     // double with 15 significant digits when that round-trips, so a 16-digit sequence ending in
     // 0 came out as `1.7907233899972e+15`, a float that integer parsers such as serde_json's
     // `as_i64()` refuse. Thirteen digits always print as plain integers.
+    hub->session_epoch = static_cast<uint32_t>(ts.tv_sec);
+    if (hub->session_epoch == 0) hub->session_epoch = 1;
     hub->epoch = static_cast<uint64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
     hub->latest = hub->floor = hub->lost_through = hub->epoch;
     return hub;
@@ -963,8 +968,15 @@ cJSON *ReadyBody(Hub *hub) {
     }
     char session[24];
     snprintf(session, sizeof(session), "%llu", static_cast<unsigned long long>(hub->epoch));
-    if (!cJSON_AddStringToObject(extension, "session_id", session) ||
+    cJSON *contract_session = cJSON_CreateObject();
+    if (!contract_session || !cJSON_AddStringToObject(body, "contract", "satori-link/v1") ||
+        !cJSON_AddStringToObject(extension, "session_id", session) ||
         !cJSON_AddNumberToObject(extension, "sn", static_cast<double>(hub->latest)) ||
+        !cJSON_AddNumberToObject(contract_session, "epoch", static_cast<double>(hub->session_epoch)) ||
+        !cJSON_AddStringToObject(contract_session, "id", session) ||
+        !cJSON_AddItemToObject(body, "session", contract_session) ||
+        !cJSON_AddNumberToObject(body, "sequence", static_cast<double>(hub->latest)) ||
+        !cJSON_AddNumberToObject(body, "timestamp_ms", static_cast<double>(hub->epoch)) ||
         !cJSON_AddItemToObject(body, "satori_wx", extension)) {
         cJSON_Delete(body);
         cJSON_Delete(extension);
@@ -1117,6 +1129,21 @@ char *Apply(Hub *hub, const char *json, bool meta) {
         cJSON_AddNumberToObject(body, "timestamp", static_cast<double>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000);
     }
     if (!Integer(Item(body, "timestamp"))) {
+        cJSON_Delete(body);
+        return nullptr;
+    }
+    // Versioned contract metadata is additive to the Satori v1 event body. Legacy clients keep
+    // reading `sn`/`timestamp`; contract-aware hosts use the explicit units and session epoch.
+    char session[24];
+    snprintf(session, sizeof(session), "%llu", static_cast<unsigned long long>(hub->epoch));
+    cJSON *contract_session = cJSON_CreateObject();
+    if (!contract_session || !cJSON_AddStringToObject(body, "contract", "satori-link/v1") ||
+        !cJSON_AddNumberToObject(body, "sequence", static_cast<double>(hub->latest + 1)) ||
+        !cJSON_AddNumberToObject(body, "timestamp_ms", Item(body, "timestamp")->valuedouble) ||
+        !cJSON_AddNumberToObject(contract_session, "epoch", static_cast<double>(hub->session_epoch)) ||
+        !cJSON_AddStringToObject(contract_session, "id", session) ||
+        !cJSON_AddItemToObject(body, "session", contract_session)) {
+        cJSON_Delete(contract_session);
         cJSON_Delete(body);
         return nullptr;
     }

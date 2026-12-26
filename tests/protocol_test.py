@@ -85,6 +85,16 @@ class ProtocolTests(unittest.TestCase):
         status, capabilities = self.http('internal/capabilities')
         self.assertEqual(status, 200)
         self.assertEqual(set(capabilities['standard_methods']), set(PARAMS) | {'upload.create'})
+        self.assertEqual(capabilities.get('contract'), 'satori-link/v1')
+        for key in ('methods', 'events', 'elements', 'actions', 'unsupported'):
+            self.assertIsInstance(capabilities.get(key), list, key)
+        self.assertEqual(set(capabilities['methods']), set(capabilities['standard_methods']))
+        self.assertEqual(set(capabilities['events']), set(capabilities['event_types']))
+        self.assertEqual(set(capabilities['elements']), set(capabilities['message_elements']))
+        limits = capabilities['limits']
+        for key in ('upload_bytes', 'inline_media_bytes', 'message_elements', 'messages_per_request', 'send_timeout_ms'):
+            self.assertIsInstance(limits.get(key), int, key)
+        self.assertEqual(limits['message_elements'], 8)
         for name, params in PARAMS.items():
             with self.subTest(method=name):
                 status, body = self.http(name, params)
@@ -97,16 +107,22 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.http('message.list', {'channel_id': 'c', 'limit': 0})[0], 400)
         self.assertEqual(self.http('guild.member.mute', {'guild_id': 'g', 'user_id': 'u', 'duration': -1})[0], 400)
     def test_errors_carry_code_and_message(self):
-        # Every non-2xx body is {"code": <slug>, "message": <text>}; clients branch on code.
+        # Every non-2xx body keeps code/message and carries the versioned contract classification.
         cases = [
-            (self.http('message.create', {'channel_id': 'c'}), 400, 'invalid_request'),
-            (self.http('nosuch.method'), 404, 'not_found'),
-            (self.http('message.create', {'channel_id': 'c', 'content': 'x'}, {'Satori-User-ID': 'nobody'}), 403, 'login_not_found'),
+            (self.http('message.create', {'channel_id': 'c'}), 400, 'invalid_request', 'invalid_target', 'never'),
+            (self.http('nosuch.method'), 404, 'not_found', 'unsupported', 'never'),
+            (self.http('message.create', {'channel_id': 'c', 'content': 'x'}, {'Satori-User-ID': 'nobody'}), 403, 'login_not_found', 'permission_denied', 'never'),
+            (self.http('message.get', {'channel_id': 'c', 'message_id': 'm' * 20000}), 413, 'payload_too_large', 'invalid_target', 'never'),
         ]
-        for (status, body), want_status, want_code in cases:
+        for (status, body), want_status, want_code, want_category, want_retry in cases:
             self.assertEqual(status, want_status, body)
+            self.assertEqual(body.get('contract'), 'satori-link/v1', body)
             self.assertEqual(body.get('code'), want_code, body)
+            self.assertEqual(body.get('category'), want_category, body)
+            self.assertEqual(body.get('retry_class'), want_retry, body)
             self.assertTrue(body.get('message'), body)
+            if want_category == 'platform_error':
+                self.assertTrue(body.get('diagnostic_ref'), body)
     def test_pagination(self):
         _, first = self.http('message.list', {'channel_id': 'c'})
         _, second = self.http('message.list', {'channel_id': 'c', 'next': first['next']})
@@ -315,7 +331,12 @@ class ProtocolTests(unittest.TestCase):
             w.upgrade(); _, ready = w.identify()
             ready = json.loads(ready)
             extension = ready['body'].pop('satori_wx')  # the process identity rides in READY only
-            self.assertEqual(ready['body'], self.http('meta')[1])
+            meta = self.http('meta')[1]
+            self.assertEqual(ready['body']['logins'], meta['logins'])
+            self.assertEqual(ready['body']['proxy_urls'], meta['proxy_urls'])
+            self.assertEqual(ready['body']['contract'], 'satori-link/v1')
+            self.assertEqual(ready['body']['sequence'], extension['sn'])
+            self.assertEqual(ready['body']['timestamp_ms'], int(extension['session_id']))
             self.assertEqual(extension['sn'], self.http('internal/status')[1]['sequence'])
             with Wire() as again:  # same process, same session id; a restart would change it
                 again.upgrade(); _, second = again.identify()
@@ -333,6 +354,12 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(event['op'], 0)
             body = event['body']; self.assertEqual(body['message']['content'], '你好')
             self.assertEqual(set(body['login']), {'sn', 'user', 'platform'})
+            self.assertEqual(body.get('contract'), 'satori-link/v1')
+            self.assertEqual(body.get('sequence'), body.get('sn'))
+            self.assertIsInstance(body.get('timestamp_ms'), int)
+            self.assertGreater(body['timestamp_ms'], 0)
+            self.assertIsInstance(body.get('session', {}).get('id'), str)
+            self.assertGreater(body['session']['epoch'], 0)
             self.assertGreater(body['timestamp'], 1700000000000)
         self.publish(self.event('断线消息')); self.wait_sequence(body['sn'] + 1)
         with Wire() as c:

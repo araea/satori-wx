@@ -9,6 +9,8 @@ export SATORI_WCDB_LIB=${SATORI_WCDB_LIB:-/data/data/com.termux/files/usr/lib/li
 export SATORI_ACCOUNT_TMP=$OUT/tmp SATORI_TMPROOT=$OUT/tmp SATORI_WATCH_TMP=$OUT/tmp
 export SATORI_FIXTURES=$R/tests/fixtures
 
+python3 "$R/tests/satori_contract.py"
+
 # 版式检查：与 .clang-format 对不上就失败（没装 clang-format 时跳过）。
 if command -v clang-format >/dev/null 2>&1; then
     (cd "$R" && git ls-files 'native/*.cpp' 'native/*.h' 'tests/*.cpp' 'tools/*.cpp' |

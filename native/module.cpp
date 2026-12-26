@@ -148,6 +148,7 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
     // standard_methods, unsupported, event_types, message_elements, limits): acumen negotiates
     // on it instead of guessing from the adapter's name. standard_methods is added by the server
     // from login.features; `unsupported` below is the standard methods WeChat has no concept for.
+    cJSON_AddStringToObject(object, "contract", "satori-link/v1");
     cJSON_AddStringToObject(object, "adapter", "satori-wx");
     cJSON_AddStringToObject(object, "version", SATORI_WX_VERSION);
     cJSON_AddStringToObject(object, "platform", "wechat");
@@ -172,6 +173,25 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
         cJSON_AddItemToObject(object, "message_elements", elements);
         for (const char *name : kElements) cJSON_AddItemToArray(elements, cJSON_CreateString(name));
     }
+    // Contract v1 aliases keep capability negotiation data-shaped and platform-neutral.
+    size_t feature_count = 0;
+    const char *const *features = satori::WeChatFeatures(&feature_count);
+    cJSON *methods = cJSON_CreateArray();
+    cJSON *contract_events = cJSON_CreateArray();
+    cJSON *contract_elements = cJSON_CreateArray();
+    if (methods) {
+        cJSON_AddItemToObject(object, "methods", methods);
+        for (size_t i = 0; i < feature_count; ++i)
+            if (strcmp(features[i], "guild.plain")) cJSON_AddItemToArray(methods, cJSON_CreateString(features[i]));
+    }
+    if (contract_events) {
+        cJSON_AddItemToObject(object, "events", contract_events);
+        for (const char *name : kEvents) cJSON_AddItemToArray(contract_events, cJSON_CreateString(name));
+    }
+    if (contract_elements) {
+        cJSON_AddItemToObject(object, "elements", contract_elements);
+        for (const char *name : kElements) cJSON_AddItemToArray(contract_elements, cJSON_CreateString(name));
+    }
     cJSON *limits = cJSON_CreateObject();
     if (limits) {
         cJSON_AddItemToObject(object, "limits", limits);
@@ -181,10 +201,12 @@ void AddBackendStatus(cJSON *object, bool capabilities) {
                                 static_cast<double>(12u << 20)); // data: / base64:// non-picture media
         cJSON_AddNumberToObject(limits, "inline_image_bytes", static_cast<double>(8u << 20));
         cJSON_AddNumberToObject(limits, "messages_per_request", 16); // <message> parts
+        cJSON_AddNumberToObject(limits, "message_elements", 8);
         cJSON_AddNumberToObject(limits, "media_per_message", 8);
         cJSON_AddNumberToObject(limits, "images_per_message", 4);
         cJSON_AddNumberToObject(limits, "voice_max_seconds", 60); // longer <audio> goes out as a file
         cJSON_AddNumberToObject(limits, "upload_ttl_seconds", 300);
+        cJSON_AddNumberToObject(limits, "send_timeout_ms", 12000);
     }
     // The internal/* routes, named like satori-qq's `actions` so a client checks one list on both.
     static const char *const kActions[] = {
