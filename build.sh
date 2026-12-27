@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 R=${SATORI_WX_ROOT:-$SCRIPT_DIR}
 VERSION=$(sed -n 's/^version=//p' "$R/module.prop")
+VERSION_NUM=${VERSION#v}
+[[ $VERSION_NUM =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "module.prop 的 version 无效：$VERSION" >&2; exit 1; }
 CACHE_ROOT=${SATORI_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/araea}
 # Build output lives in the cache by default. Set SATORI_WX_OUT explicitly when a release job
 # needs a staging directory. This keeps APK/zip/object/log output out of the source checkout.
@@ -17,7 +19,7 @@ OBJ="$OUT/obj"
 mkdir -p "$OBJ"
 FLAGS=(-std=c++20 -O2 -fPIC -fvisibility=hidden -fno-exceptions -fno-rtti
        -fno-threadsafe-statics -nostdinc++ -nostdlib++ -Wall -Wextra -Werror
-       -I "$R/native")
+       "-DSATORI_WX_VERSION=\"$VERSION_NUM\"" -I "$R/native")
 FLAGS_KEY=$(printf '%q ' "$CXX" "${FLAGS[@]}" "$R" | sha256sum | awk '{print $1}')
 STAMP="$OBJ/.flags-$FLAGS_KEY"
 if [ ! -f "$STAMP" ]; then
@@ -63,6 +65,12 @@ CJSON_OBJ=$(compile_cjson)
     -Wl,--no-undefined,-z,relro,-z,now,-z,max-page-size=16384 \
     -Wl,--version-script="$R/native/zygisk.map" -llog -ldl \
     -o "$WORK/module/zygisk/arm64-v8a.so"
+python3 - "$WORK/module/zygisk/arm64-v8a.so" "$VERSION_NUM" <<'PYVERIFY'
+import sys
+blob = open(sys.argv[1], 'rb').read()
+if sys.argv[2].encode('ascii') + b'\0' not in blob:
+    sys.exit('模块内运行时版本号与 module.prop 不一致：' + sys.argv[2])
+PYVERIFY
 DEVICE_OBJ=$(compile_cpp "$R/tools/device_verify.cpp")
 ACCOUNT_OBJ=$(compile_cpp "$R/tools/account_probe.cpp")
 WCDB_PROBE_OBJ=$(compile_cpp "$R/tools/wcdb_probe.cpp")
