@@ -38,54 +38,83 @@ GUARD=$G/wxguard.sh
 CONF=$M/satori-wx.conf
 
 b64() { base64 -w 0 2>/dev/null || base64; }
+b64s() { base64 -w 0 <<< "$1" 2>/dev/null || base64 <<< "$1"; }
 prop() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n 1; }
-conf_key() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | head -n 1 | tr -d '\r'; }
 
 guard() { [ -f "$GUARD" ] || GUARD=$MODDIR/wxguard.sh; /system/bin/sh "$GUARD" "$@"; }
 
-# 调服务：POST /v1/<路径>，打印正文，最后一行是 HTTP 状态码；连不上时 curl 的退出码记在 $FAIL。
+# 读一次配置，供本进程里后续所有 API 调用使用（不再每次启动 sed 去查）。
+API_PORT=5601; API_TOKEN=
+load_conf() {
+    API_PORT=5601; API_TOKEN=
+    [ -r "$CONF" ] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        v=${v%$'\r'}
+        case $k in
+            port) [ -n "$v" ] && API_PORT=$v ;;
+            token) API_TOKEN=$v ;;
+        esac
+    done < "$CONF"
+}
+
+# 调服务：POST /v1/<路径>，打印正文，最后一行是 HTTP 状态码；连不上时 curl 的退出码记在 $?。
 api() {
-    if [ -n "${PROBE_PORT:-}" ]; then
-        port=$PROBE_PORT; token=$PROBE_TOKEN
-    else
-        port=$(conf_key port); port=${port:-5601}
-        token=$(conf_key token)
-    fi
-    data=$2; [ -n "$data" ] || data='{}'
-    curl --noproxy '*' -s -m 3 -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
-        -d "$data" -w '\n%{http_code}' "http://127.0.0.1:$port/v1/$1" 2>/dev/null
+    local data=$2
+    [ -n "$data" ] || data='{}'
+    curl --noproxy '*' -s -m 3 -X POST -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+        -d "$data" -w '\n%{http_code}' "http://127.0.0.1:$API_PORT/v1/$1" 2>/dev/null
 }
 
 probe() {
     now=$(date +%s)
-    [ -d "$M" ] && echo module=1
-    [ -f "$M/disable" ] && echo disabled=1
-    [ -f "$M/remove" ] && echo removing=1
-    { [ -d "$U" ] || [ -f "$M/update" ]; } && echo update=1
-    echo "version=$(prop version "$M/module.prop")"
-    echo "version_code=$(prop versionCode "$M/module.prop")"
-    if [ -f "$U/module.prop" ]; then
-        echo "update_version=$(prop version "$U/module.prop")"
-        echo "update_code=$(prop versionCode "$U/module.prop")"
+    local k v line t ln trim f m z zy p cmd part en= pv= pc= pt=0 gp= w= auth= cg= frozen=0 ts n=0 code= body= av= asdk= at=0 pv_line=
+    load_conf
+    version=; version_code=; update_version=; update_code=
+    if [ -d "$M" ]; then
+        echo module=1
+        [ -f "$M/disable" ] && echo disabled=1
+        [ -f "$M/remove" ] && echo removing=1
+        { [ -d "$U" ] || [ -f "$M/update" ]; } && echo update=1
+        if [ -r "$M/module.prop" ]; then
+            while IFS='=' read -r k v; do
+                case $k in version) version=$v ;; versionCode) version_code=$v ;; esac
+            done < "$M/module.prop"
+        fi
+        echo "version=$version"
+        echo "version_code=$version_code"
+        if [ -r "$U/module.prop" ]; then
+            while IFS='=' read -r k v; do
+                case $k in version) update_version=$v ;; versionCode) update_code=$v ;; esac
+            done < "$U/module.prop"
+            echo "update_version=$update_version"
+            echo "update_code=$update_code"
+        fi
     fi
     [ -f "$CONF" ] && echo "conf=$(b64 < "$CONF")"
-    [ -f "$FLAG" ] && echo "enabled=$(cat "$FLAG")"
-    # 安装包版本 60 秒缓存：页面每 4 秒探测一次，dumpsys 不必跟着每一拍执行。
-    pv=""; pc=""; pt=0
+    [ -f "$FLAG" ] && { read -r en < "$FLAG"; echo "enabled=$en"; }
+    # 安装包版本 5 分钟缓存：页面每 4 秒轮询一次，dumpsys 不必跟着每一拍执行。
     if [ -r "$G/pkg.cache" ]; then
         IFS='|' read -r pv pc pt < "$G/pkg.cache" 2>/dev/null || true
-        case "$pt" in ''|*[!0-9]*) pt=0 ;; esac
-        [ $((now - pt)) -lt 60 ] || { pv=""; pc=""; }
+        case $pt in ''|*[!0-9]*) pt=0 ;; esac
+        [ $((now - pt)) -lt 300 ] || { pv=; pc=; }
     fi
     if [ -z "$pv" ]; then
         pkg_info=$(dumpsys package "$PKG" 2>/dev/null)
-        pv=$(printf '%s\n' "$pkg_info" | sed -n 's/^ *versionName=//p' | head -n 1)
-        pc=$(printf '%s\n' "$pkg_info" | sed -n 's/^ *versionCode=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        while IFS= read -r ln; do
+            trim=${ln#"${ln%%[![:space:]]*}"}
+            case $trim in
+                versionName=*) [ -z "$pv" ] && pv=${trim#versionName=} ;;
+                versionCode=*) [ -z "$pc" ] && { t=${trim#versionCode=}; pc=${t%%[!0-9]*}; } ;;
+            esac
+            [ -n "$pv" ] && [ -n "$pc" ] && break
+        done <<EOF
+$pkg_info
+EOF
         if [ -n "$pv" ]; then
             mkdir -p "$G" 2>/dev/null
-            t="$G/.pkg.cache.$$"
-            printf '%s|%s|%s\n' "$pv" "$pc" "$now" > "$t" 2>/dev/null &&
-                mv -f "$t" "$G/pkg.cache" 2>/dev/null || rm -f "$t" 2>/dev/null
+            printf '%s|%s|%s\n' "$pv" "$pc" "$now" > "$G/.pkg.cache.$$" 2>/dev/null &&
+                mv -f "$G/.pkg.cache.$$" "$G/pkg.cache" 2>/dev/null || rm -f "$G/.pkg.cache.$$" 2>/dev/null
         fi
     fi
     if [ -n "$pv" ]; then
@@ -93,78 +122,113 @@ probe() {
         echo "wechat_version=$pv"
         [ -n "$pc" ] && echo "wechat_version_code=$pc"
     fi
-    echo "android_version=$(getprop ro.build.version.release 2>/dev/null)"
-    echo "android_sdk=$(getprop ro.build.version.sdk 2>/dev/null)"
+    # 系统版本一天缓存一次（只有 OTA 会变）；轮询不再每次启动两个 getprop。
+    av=; asdk=; at=0
+    if [ -r "$G/sys.cache" ]; then
+        IFS='|' read -r av asdk at < "$G/sys.cache" 2>/dev/null || true
+        case $at in ''|*[!0-9]*) at=0 ;; esac
+        [ -n "$av" ] && [ $((now - at)) -lt 86400 ] || { av=; asdk=; }
+    fi
+    if [ -z "$av" ]; then
+        av=$(getprop ro.build.version.release 2>/dev/null)
+        asdk=$(getprop ro.build.version.sdk 2>/dev/null)
+        if [ -n "$av" ]; then
+            mkdir -p "$G" 2>/dev/null
+            printf '%s|%s|%s\n' "$av" "$asdk" "$now" > "$G/.sys.cache.$$" 2>/dev/null &&
+                mv -f "$G/.sys.cache.$$" "$G/sys.cache" 2>/dev/null || rm -f "$G/.sys.cache.$$" 2>/dev/null
+        fi
+    fi
+    echo "android_version=$av"
+    echo "android_sdk=$asdk"
     # Zygisk Next 的已加载模块列表：当前进程里没有本模块时，服务必然起不来。
-    z=""
-    for p in /data/adb/zygisksu/modules_info /data/adb/ksu/log/modules_info; do
-        [ -r "$p" ] || continue
-        while read -r mname mrest; do
-            if [ "$mname" = "$ID" ]; then z=loaded; break; fi
-        done < "$p"
-        [ "$z" = loaded ] && break
+    for f in /data/adb/zygisksu/modules_info /data/adb/ksu/log/modules_info; do
+        [ -r "$f" ] || continue
         z=missing
+        while read -r m _; do
+            [ "$m" = "$ID" ] && { z=loaded; break; }
+        done < "$f"
+        zy=$z
+        [ "$zy" = loaded ] && break
     done
-    [ -n "$z" ] && echo "zygisk=$z"
+    [ -n "$zy" ] && echo "zygisk=$zy"
     if [ -f "$M/zygisk/arm64-v8a.so" ]; then echo so=1; else echo so=0; fi
-    pid=$(pidof "$PKG" 2>/dev/null); pid=${pid%% *}
+    p=$(pidof "$PKG" 2>/dev/null); pid=${p%% *}
     echo "pid=$pid"
     # ColorOS 的 Hans 等机制会用 cgroup freezer 冻住后台微信：进程还在，服务线程却停着。
     if [ -n "$pid" ]; then
-        cg=$(sed -n 's/^0:://p' /proc/$pid/cgroup 2>/dev/null)
-        if [ "$(sed -n 's/^frozen //p' /sys/fs/cgroup$cg/cgroup.events 2>/dev/null)" = 1 ] \
-            || grep -q freezer /proc/$pid/wchan 2>/dev/null; then echo frozen=1; fi
+        if [ -r "/proc/$pid/cgroup" ]; then
+            while IFS= read -r line; do
+                case $line in 0::*) cg=${line#0::}; break ;; esac
+            done < "/proc/$pid/cgroup"
+        fi
+        if [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cgroup.events" ]; then
+            while read -r k v; do
+                [ "$k" = frozen ] && { [ "$v" = 1 ] && frozen=1; break; }
+            done < "/sys/fs/cgroup$cg/cgroup.events"
+        fi
+        if [ "$frozen" = 0 ] && [ -r "/proc/$pid/wchan" ]; then
+            v=; read -r v < "/proc/$pid/wchan"
+            case $v in *freezer*) frozen=1 ;; esac
+        fi
     fi
+    [ "$frozen" = 1 ] && echo frozen=1
     # 微信自己的鉴权记录：非零 uin 表示微信里有已登录的账号（区分「没登录」与「服务没认出」）。
-    sed -n 's/.*name="_auth_uin" value="\(-\{0,1\}[0-9]*\)".*/auth=\1/p' \
-        "$DATA/shared_prefs/auth_info_key_prefs.xml" 2>/dev/null | head -n 1
-    [ -f "$PUBLISHED" ] && echo "published=$(b64 < "$PUBLISHED")"
+    if [ -r "$DATA/shared_prefs/auth_info_key_prefs.xml" ]; then
+        while IFS= read -r ln; do
+            case $ln in *'name="_auth_uin" value="'*)
+                t=${ln#*name=\"_auth_uin\" value=\"}; auth=${t%%\"*}; break ;;
+            esac
+        done < "$DATA/shared_prefs/auth_info_key_prefs.xml"
+        [ -n "$auth" ] && echo "auth=$auth"
+    fi
+    if [ -r "$PUBLISHED" ]; then
+        pv_line=; read -r pv_line < "$PUBLISHED"
+        echo "published=$pv_line"
+    fi
     if [ -r "$G/guard.state" ]; then
-        while IFS='=' read -r gk gv; do
-            case $gk in
-                MODE) echo "guard=$gv" ;;
-                REASON) echo "guard_reason=$gv" ;;
+        while IFS='=' read -r k v; do
+            v=${v%$'\r'}
+            case $k in
+                MODE) echo "guard=$v" ;;
+                REASON) echo "guard_reason=$v" ;;
             esac
         done < "$G/guard.state"
     fi
-    gp=""; read -r gp < "$G/guard.pid" 2>/dev/null || true
+    gp=; read -r gp < "$G/guard.pid" 2>/dev/null || gp=
     if [ -n "$gp" ] && [ -r "/proc/$gp/cmdline" ]; then
-        cmd=$(tr '\0' ' ' < "/proc/$gp/cmdline" 2>/dev/null)
-        case "$cmd" in *wxguard.sh*run*) echo guard_running=1 ;; esac
+        cmd=
+        while IFS= read -r -d '' part; do cmd="$cmd $part"; done < "/proc/$gp/cmdline"
+        case $cmd in *wxguard.sh*run*) echo guard_running=1 ;; esac
     fi
     # pid 文件可能是旧的（进程号被别的进程用了）：认命令行里的 thaw-watch。
-    w=""; read -r w < "$G/guard.thaw.pid" 2>/dev/null || true
+    w=; read -r w < "$G/guard.thaw.pid" 2>/dev/null || w=
     if [ -n "$w" ] && [ -r "/proc/$w/cmdline" ]; then
-        cmd=$(tr '\0' ' ' < "/proc/$w/cmdline" 2>/dev/null)
-        case "$cmd" in *thaw-watch*) echo guard_watch=1 ;; esac
+        cmd=
+        while IFS= read -r -d '' part; do cmd="$cmd $part"; done < "/proc/$w/cmdline"
+        case $cmd in *thaw-watch*) echo guard_watch=1 ;; esac
     fi
     if [ -r "$G/guard.restarts" ]; then
-        n=0
         while read -r ts _; do
-            case "$ts" in ''|*[!0-9]*) continue ;; esac
+            case $ts in ''|*[!0-9]*) continue ;; esac
             [ "$ts" -gt $((now - 3600)) ] && n=$((n + 1))
         done < "$G/guard.restarts"
         echo "guard_restarts_1h=$n"
     fi
     # 服务的实时应答：冻结时会超时，所以只等 3 秒。
-    PROBE_PORT=5601; PROBE_TOKEN=
-    if [ -r "$CONF" ]; then
-        while IFS='=' read -r ck cv; do
-            case $ck in
-                port) PROBE_PORT=$cv ;;
-                token) PROBE_TOKEN=$cv ;;
-            esac
-        done < "$CONF"
-    fi
     if [ -n "$pid" ] && [ -f "$CONF" ]; then
         out=$(api internal/status); rc=$?
-        code=$(printf '%s' "$out" | tail -n 1)
+        code=${out##*$'\n'}
         echo "http=${code:-0}"
         echo "curl=$rc"
         if [ "$code" = 200 ]; then
-            printf '%s' "$out" | sed '$d' | { printf 'status='; b64; echo; }
-            meta=$(api meta)
-            [ "$(printf '%s' "$meta" | tail -n 1)" = 200 ] && printf '%s' "$meta" | sed '$d' | { printf 'meta='; b64; echo; }
+            body=${out%$'\n'*}
+            echo "status=$body"
+            out=$(api meta)
+            code=${out##*$'\n'}
+            if [ "$code" = 200 ]; then
+                body=${out%$'\n'*}
+                echo "meta=$body"
+            fi
         fi
     fi
     echo "now=$now"
@@ -227,6 +291,7 @@ set_enabled() {
 
 # 痕迹自检：把服务端的 stealth 段原样打出来（maps/线程名/环境变量/宿主目录/native）。
 stealth() {
+    load_conf
     out=$(api internal/stealth); rc=$?
     code=$(printf '%s' "$out" | tail -n 1)
     echo "http=${code:-0}"

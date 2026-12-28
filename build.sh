@@ -83,6 +83,10 @@ NAMES_OBJ=$(compile_cpp "$R/native/wx_names.cpp")
 "$CXX" "${FLAGS[@]}" "$WCDB_PROBE_OBJ" "$OBJ/wcdb.o" -Wl,--no-undefined -ldl -o "$OUT/satori-wx-wcdb"
 "$CXX" "${FLAGS[@]}" "$WXNAMES_OBJ" "$DERIVE_OBJ" "$DEX_OBJ" "$NAMES_OBJ" \
     -Wl,--no-undefined -ldl -o "$OUT/wxnames_check"
+# 管理页静态文件：有 esbuild 时从 webroot-src 重新压缩生成 webroot/。
+if [ -x "$R/tools/build-webui.sh" ] && command -v esbuild >/dev/null 2>&1; then
+    "$R/tools/build-webui.sh" >/dev/null
+fi
 cp "$R/module.prop" "$R/customize.sh" "$R/service.sh" "$R/action.sh" "$R/uninstall.sh" "$R/ctl.sh" "$R/tools/wxguard.sh" "$WORK/module/"
 # Standard Zygisk app module, not a ZN service module. No system overlay.
 touch "$WORK/module/skip_mount"

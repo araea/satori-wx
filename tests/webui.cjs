@@ -32,12 +32,12 @@ function sample() {
   if (wx) return {
     ...base, conf: b64('port=' + port + '\ntoken=' + token + '\n'), wechat_version: '8.0.81', wechat_version_code: 3240,
     android_version: 11, android_sdk: 30, guard: 'ARMED', guard_running: 1, guard_watch: 1, auth: 1, http: 200,
-    meta: b64({ logins: [{ status: 1, user: { id: 'wx_demo', nick: '林间月' }, features: Array(37).fill('a') }] }),
-    status: b64(status),
+    meta: JSON.stringify({ logins: [{ status: 1, user: { id: 'wx_demo', nick: '林间月' }, features: Array(37).fill('a') }] }),
+    status: JSON.stringify(status),
   };
   return {
-    ...base, qq_version: '9.5.0', qq_version_code: 17430, guard: b64({ mode: 'ARMED', running: true }),
-    config: b64(config), health_port: port, stage: b64('pid=2026\nstep=running'), health: b64(health),
+    ...base, qq_version: '9.5.0', qq_version_code: 17430, guard: JSON.stringify({ mode: 'ARMED', running: true }),
+    config: b64(config), health_port: port, stage: 'pid=2026 step=running', health: JSON.stringify(health),
   };
 }
 
@@ -175,7 +175,10 @@ async function run(page, url) {
   await viewport(360, 800);
   await page.goto(url);
   await page.waitForSelector('.hero.success');
+  // 诊断页在第一次打开时才建 DOM（首屏懒构建）。
+  await go('diagnostics');
   assert.equal(await page.$$eval('.diag-row', rows => rows.length), wx ? 18 : 17);
+  await go('overview');
   const result = await page.evaluate(async () => {
     const initial = calls.length;
     const fire = () => document.dispatchEvent(new Event('visibilitychange'));
@@ -255,6 +258,16 @@ async function run(page, url) {
   await page.keyboard.press('Escape');
   await page.waitForSelector('dialog', { hidden: true });
   assert.ok(await page.evaluate(() => !calls.includes('guard')));
+  // 外观主题切换、导航胶囊与诊断分组
+  await click('.seg-btn[data-value="dark"]');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+  await click('.seg-btn[data-value="light"]');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
+  await click('.seg-btn[data-value="auto"]');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme),
+    await page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  assert.equal(await page.evaluate(() => document.querySelector('nav').classList.contains('has-pill')), true);
+  assert.equal(await page.$$eval('.diag-group', g => g.length), 3);
   console.log('复制、校验、草稿、并发保存、冲突与取消通过');
 
   const next = wx ? 'v9.0.0' : '9.0.0';
@@ -290,13 +303,13 @@ async function run(page, url) {
   assert.match(await read('.hero h2'), /冻结/);
   await refresh({ ...original, enabled: 0, http: 0, health: '' });
   assert.equal(await read('.hero h2'), '已关闭');
-  await refresh(wx ? { ...original, meta: '' } : { ...original, health: b64({ ...health, online: false, online_detail: { reason: 'account-unknown' } }) });
+  await refresh(wx ? { ...original, meta: '' } : { ...original, health: JSON.stringify({ ...health, online: false, online_detail: { reason: 'account-unknown' } }) });
   assert.match(await read('.hero h2'), /账号状态未知|正在识别账号/);
-  await refresh(wx ? { ...original, status: b64({ ...status, keepalive: { enabled: true, notify: 'disabled' } }) }
-    : { ...original, health: b64({ ...health, notice: 'disabled/channel' }) });
+  await refresh(wx ? { ...original, status: JSON.stringify({ ...status, keepalive: { enabled: true, notify: 'disabled' } }) }
+    : { ...original, health: JSON.stringify({ ...health, notice: 'disabled/channel' }) });
   assert.equal(await page.$eval('.alert-card', el => el.hidden), false);
-  await refresh(wx ? { ...original, status: b64({ ...status, send: { state: 'incompatible', detail: 'private-' + token } }) }
-    : { ...original, health: b64({ ...health, online: false, online_detail: { reason: 'listener-missing', listener_error: token } }) });
+  await refresh(wx ? { ...original, status: JSON.stringify({ ...status, send: { state: 'incompatible', detail: 'private-' + token } }) }
+    : { ...original, health: JSON.stringify({ ...health, online: false, online_detail: { reason: 'listener-missing', listener_error: token } }) });
   await go('diagnostics');
   await click('.diagnostics .btn.tonal');
   assert.ok(await page.evaluate(t => !copied.includes(t), token));
