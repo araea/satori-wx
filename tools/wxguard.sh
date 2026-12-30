@@ -906,5 +906,5 @@ main() {
     esac
 }
 
-# WXGUARD_LIB_ONLY=1 时只加载函数，不执行命令（tests/wxguard-test.sh 用）。
+# WXGUARD_LIB_ONLY=1 时只加载函数，不执行命令（仅加载函数，不执行命令）。
 [ "${WXGUARD_LIB_ONLY:-0}" = "1" ] || main "$@"
